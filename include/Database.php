@@ -39,9 +39,16 @@ class Database
 
     public int $lastError = 0;
 
-    public function __construct(bool $persistent = false)
+    private array $config;
+
+    /**
+     * @param bool $persistent
+     * @param array|null $config the connection (host, user, pass, db_name): DB_CONFIG unless given
+     */
+    public function __construct(bool $persistent = false, ?array $config = null)
     {
         $this->persistent = $persistent;
+        $this->config = $config ?? DB_CONFIG;
     }
 
     public function setPersistent(bool $persistent): void
@@ -56,10 +63,10 @@ class Database
     {
         try {
             $link = mysqli_connect(
-                ($this->persistent ? 'p:' : '') . DB_CONFIG['host'],
-                DB_CONFIG['user'],
-                DB_CONFIG['pass'],
-                DB_CONFIG['db_name']
+                ($this->persistent ? 'p:' : '') . $this->config['host'],
+                $this->config['user'],
+                $this->config['pass'],
+                $this->config['db_name']
             );
             if ($link === false) {
                 throw new mysqli_sql_exception('mysqli_connect returned false', 7777);
@@ -70,14 +77,13 @@ class Database
                 MYSQLI_OPT_INT_AND_FLOAT_NATIVE,
                 1
             ) or throw new mysqli_sql_exception('mysqli_options returned false', 7777);
+            // Sends SET NAMES utf8mb4 itself (mysqlnd) and sets the charset real_escape_string()
+            // escapes for. The SET NAMES of its own that followed was one more round trip per
+            // connection, so per API request, for nothing.
             mysqli_set_charset(
                 $link,
                 'utf8mb4'
             ) or throw new mysqli_sql_exception('mysqli_set_charset returned false', 7777);
-            mysqli_query(
-                $link,
-                'SET NAMES utf8mb4'
-            ) or throw new mysqli_sql_exception('mysqli_query set names returned false', 7777);
 
             $this->dbLink = [
                 'link' => $link,
@@ -88,7 +94,7 @@ class Database
 
             return true;
         } catch (mysqli_sql_exception $e) {
-            $this->dbErrorLog($this->dbDebug('CONNECT TO DATABASE: ' . DB_CONFIG['db_name'], $e));
+            $this->dbErrorLog($this->dbDebug('CONNECT TO DATABASE: ' . $this->config['db_name'], $e));
             if ($retries > 0 && in_array($e->getCode(), self::CONN_ERROR_CODES, true)) {
                 usleep(500000);
                 return $this->connect($retries - 1);
@@ -150,7 +156,8 @@ class Database
 
     public function xaTXFinalize(array $stages = self::XA_TX_FINALIZE_STAGES, bool $skipCommit = false): bool
     {
-        if ($this->dbLink['xa_tx_status'] !== self::XA_TX_STATUS_BLANK) {
+        // No connection (released by a stage that failed): no transaction of it is left to finalize.
+        if (($this->dbLink['xa_tx_status'] ?? self::XA_TX_STATUS_BLANK) !== self::XA_TX_STATUS_BLANK) {
             foreach ($stages as $statusID => $queryCommand) {
                 if ($skipCommit && $statusID === self::XA_TX_STATUS_COMMIT) {
                     return true;
@@ -163,6 +170,14 @@ class Database
                 if (!$this->xaTXQuery('XA ' . $queryCommand . ' ' . $this->formatXATX())) {
                     if ($statusID === self::XA_TX_STATUS_COMMIT) {
                         //setFallback('db_tx', 'COMMIT^' . '^' . $this->tx_id);
+                        // Not committed: the transaction stays PREPARED on the server past this
+                        // connection, holding its locks, until checkUncommitedXATX() settles it at
+                        // the start of the next run. The caller is told, and stops: what it went on
+                        // to write would wait on those locks, and fail as another error. Its id is
+                        // not this object's any more: the next transaction takes the one it is given.
+                        $this->free();
+                        $this->tx_id = [];
+                        return false;
                     } elseif ($this->dbLink['xa_has_changes']) {
                         // if an error is occurred on eding/preparing XA TX which has changes - rollback everything
                         $this->xaHandleRollback();
@@ -172,7 +187,8 @@ class Database
                     // if error is occurred on ending XA TX which has NO changes (shouldn't have ones, but anyway)
                     // just release the connection, so mysql will not hold that TX state on the opened connection
                     $this->free();
-                    continue;
+                    // Nothing is left to finalize: a next stage would run on no connection.
+                    break;
                 }
 
                 if ($statusID === self::XA_TX_STATUS_COMMIT) {
@@ -182,6 +198,9 @@ class Database
                     $this->dbLink['xa_tx_status'] = $statusID;
                     if ($statusID === self::XA_TX_STATUS_BLANK) {
                         $this->dbLink['xa_has_changes'] = false;
+                        // Rolled back, having no changes: nothing is left to commit, and an XA
+                        // COMMIT of it would fail.
+                        break;
                     }
                 }
             }
@@ -355,11 +374,10 @@ class Database
                 }
                 return ' ' . $value['sign'] . ' ' . $this->getQueryValue($value['value'], $ending);
             }
-            $result = ($compareSign === false ? '' : ' IN') . ' (';
-            foreach ($value as $oneVal) {
-                $result .= $this->getQueryValue($oneVal) . ',';
-            }
-            return mb_substr($result, 0, -1) . ')' . $ending;
+            // Joined rather than cut: mb_substr() took the last ',' off and rewrote each byte of a
+            // value that is not UTF-8 to '?' on the way.
+            return ($compareSign === false ? '' : ' IN') . ' (' .
+                implode(',', array_map($this->getQueryValue(...), $value)) . ')' . $ending;
         }
 
         return ($compareSign === false ? '' : ' = ') . '\'' . mysqli_real_escape_string($this->dbLink['link'], $value) . '\'' . $ending;
@@ -368,11 +386,13 @@ class Database
     private function processWhere(string &$q, array $where = []): void
     {
         if ($where !== []) {
-            $q .= ' WHERE ';
+            // The conditions joined, rather than the last ' AND' cut off the whole query with
+            // mb_substr(), which rewrote each byte of a value that is not UTF-8 to '?'.
+            $conditions = [];
             foreach ($where as $key => $value) {
-                $q .= ' `' . $key . '`' . $this->getQueryValue($value, ' AND', true);
+                $conditions[] = ' `' . $key . '`' . $this->getQueryValue($value, '', true);
             }
-            $q = mb_substr($q, 0, -3);
+            $q .= ' WHERE ' . implode(' AND', $conditions);
         }
     }
 
@@ -382,28 +402,26 @@ class Database
             return false;
         }
 
-        $q = 'INSERT ' . ($ignore ? 'IGNORE ' : '') . 'INTO ' . $dbTable . ' (';
-        $v = 'VALUES (';
-
-        foreach ($data as $key => $value) {
-            $q .= '`' . $key . '`,';
-            $v .= $this->getQueryValue($value, ',');
+        // Each list is collected and joined once: cutting a trailing comma off the growing string
+        // with mb_substr() scanned all of it again each time.
+        $q = 'INSERT ' . ($ignore ? 'IGNORE ' : '') . 'INTO ' . $dbTable . ' (`' . implode('`,`', array_keys($data)) . '`) ';
+        $values = [];
+        foreach ($data as $value) {
+            $values[] = $this->getQueryValue($value);
         }
-
-        $q = mb_substr($q, 0, -1) . ') ';
-        $v = mb_substr($v, 0, -1) . ') ';
+        $v = 'VALUES (' . implode(',', $values) . ') ';
 
         if ($dup !== []) {
-            $v .= 'AS `sysdbins` ON DUPLICATE KEY UPDATE ';
+            $updates = [];
             foreach ($dup as $val) {
-                $v .= $dbTable . '.`' . $val . '` = `sysdbins`.`' . $val . '`,';
+                $updates[] = $dbTable . '.`' . $val . '` = `sysdbins`.`' . $val . '`';
             }
 
             if ($extra !== '') {
-                $v .= $extra . ',';
+                $updates[] = $extra;
             }
 
-            $v = mb_substr($v, 0, -1);
+            $v .= 'AS `sysdbins` ON DUPLICATE KEY UPDATE ' . implode(',', $updates);
         } elseif ($extra !== '') {
             $v .= 'AS `sysdbins` ON DUPLICATE KEY UPDATE ' . $extra;
         }
@@ -417,26 +435,31 @@ class Database
             return false;
         }
 
-        $q = 'INSERT ' . ($ignore ? 'IGNORE ':'') . 'INTO ' . $dbTable . ' (`' . implode('`,`', array_keys(current($data))) . '`) ';
-        $v = 'VALUES ';
+        // The first row's keys: array_first() reads it wherever the array's internal pointer is,
+        // where current() read the row the caller's pointer was on.
+        $q = 'INSERT ' . ($ignore ? 'IGNORE ':'') . 'INTO ' . $dbTable . ' (`' . implode('`,`', array_keys(array_first($data))) . '`) ';
 
+        // The rows are collected and joined once: cutting a trailing comma off the growing VALUES
+        // with mb_substr() after each row scanned all of it again, so a bulk insert of n rows (the
+        // history of a full sync) took time in n². It also turned each invalid UTF-8 byte of the
+        // statement into '?'; values now go as given, escaped (none of the callers' is binary).
+        $rows = [];
         foreach ($data as $oneInsert) {
-            $v .= '(';
+            $values = [];
             foreach ($oneInsert as $value) {
-                $v .= $this->getQueryValue($value, ',');
+                $values[] = $this->getQueryValue($value);
             }
-            $v = mb_substr($v, 0, -1);
-            $v .= '),';
+            $rows[] = '(' . implode(',', $values) . ')';
         }
-        $v = mb_substr($v, 0, -1);
+        $v = 'VALUES ' . implode(',', $rows);
 
         if ($dup !== []) {
-            $v .= ' AS `sysdbins` ON DUPLICATE KEY UPDATE ';
+            $updates = [];
             foreach ($dup as $val) {
-                $v .= '`' . $dbTable . '`.`' . $val . '` = `sysdbins`.`' . $val . '`,';
+                $updates[] = '`' . $dbTable . '`.`' . $val . '` = `sysdbins`.`' . $val . '`';
             }
 
-            $v = mb_substr($v, 0, -1);
+            $v .= ' AS `sysdbins` ON DUPLICATE KEY UPDATE ' . implode(',', $updates);
         } elseif ($extra !== '') {
             $v .= ' AS `sysdbins` ON DUPLICATE KEY UPDATE ' . $extra;
         }
@@ -450,19 +473,19 @@ class Database
             return false;
         }
 
-        $q = 'UPDATE ' . ($ignore ? 'IGNORE ':'') . $dbTable . ' SET ';
-        $w = $where !== [] ? ' WHERE' : '';
-
+        // The parts joined, not cut: mb_substr() took the last ',' and ' AND' off, and rewrote each
+        // byte of a value that is not UTF-8 to '?' on the way.
+        $set = [];
         foreach ($data as $key => $value) {
-            $q .= '`' . $key . '` = ' . $this->getQueryValue($value, ',');
+            $set[] = '`' . $key . '` = ' . $this->getQueryValue($value);
         }
-
+        $conditions = [];
         foreach ($where as $key => $value) {
-            $w .= ' `' . $key . '`' . $this->getQueryValue($value, ' AND', true);
+            $conditions[] = ' `' . $key . '`' . $this->getQueryValue($value, '', true);
         }
 
-        $q = mb_substr($q, 0, -1);
-        $w = mb_substr($w, 0, -3);
+        $q = 'UPDATE ' . ($ignore ? 'IGNORE ':'') . $dbTable . ' SET ' . implode(',', $set);
+        $w = $conditions !== [] ? ' WHERE' . implode(' AND', $conditions) : '';
 
         if ($extra !== '') {
             $w .= ' ' . $extra;
@@ -493,9 +516,12 @@ class Database
             return false;
         }
 
-        foreach ($map as $key => $value) {
-            $q = str_replace($key, $this->getQueryValue($value), $q);
-        }
+        // One pass: a value put in is never searched again, so a value holding the name of another
+        // placeholder stays as it is. Replaced one by one, it got that placeholder's value inside
+        // its own quotes.
+        // A first-class callable, not a closure around it: PHP 8.6 compiles array_map() with one
+        // into a plain loop.
+        $q = strtr($q, array_map($this->getQueryValue(...), $map));
 
         return $this->query($q, false);
     }
@@ -580,7 +606,9 @@ class Database
                 $strArgs .= ', ';
             }
 
-            $strArgs = mb_substr($strArgs, 0, -2);
+            // substr(): the ', ' cut is ASCII, and mb_substr() rewrote each byte of an argument that
+            // is not UTF-8 to '?'.
+            $strArgs = substr($strArgs, 0, -2);
             $output .= $strArgs . ')';
         }
 
@@ -588,16 +616,38 @@ class Database
             $output .= "\nError: " . $e->getMessage() . "\nError Code: " . $e->getCode() . "\nQuery: " . $q . "\n";
         }
 
-        return $output;
+        // A query on `rpc_list` names an EVM endpoint by its URL, in the query and in the string
+        // arguments of the stack, and so may the error's message: cut to scheme and host.
+        return self::redactUrls($output);
+    }
+
+    /**
+     * $text with each URL in it as scheme://host[:port] only.
+     *
+     * A paid endpoint carries its API key in the path or query of its URL, or a login before the
+     * host. dbDebug() logs a failed query whole, and EvmRpcException cuts its messages with this
+     * too: it is here, in the one class every part loads (the indexer, the registrar and its API),
+     * so an error log can always use it.
+     */
+    public static function redactUrls(string $text): string
+    {
+        return preg_replace(
+            '~\b([a-z][a-z0-9+.-]*://)(?:[^\s/?#@]*@)?([^\s/?#@`\'"<>()]+)[^\s`\'"<>()]*~i',
+            '$1$2',
+            $text
+        ) ?? $text;
     }
 
     private function dbErrorLog(string $str): void
     {
-        $fp = fopen(WORKLOGS_PATH . '/' . 'error_db.log', 'ab');
-        fwrite(
-            $fp,
-            "------" . date('Y-m-d H:i:s') . "------------------\n" . $str . "\n"
+        // One file_put_contents(), not fopen() and fwrite(): when the log could not be opened, the
+        // false of fopen() went on to fwrite() as a TypeError, which took the place of the database
+        // error being logged and skipped connect()'s retry. Now the log that can't be written is a
+        // warning, and the caller gets its false as before.
+        file_put_contents(
+            WORKLOGS_PATH . '/' . 'error_db.log',
+            "------" . date('Y-m-d H:i:s') . "------------------\n" . $str . "\n",
+            FILE_APPEND | LOCK_EX
         );
-        fclose($fp);
     }
 }

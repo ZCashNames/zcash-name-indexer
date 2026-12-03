@@ -8,6 +8,17 @@ const DB_CONFIG = [
     'db_name' => '{:db_name:}',
 ];
 
+// Optional: a user of its own for the API (api.php), which only reads. Unset, the API uses
+// DB_CONFIG.
+//   CREATE USER '{:db_user:}_api'@'{:db_host:}' IDENTIFIED BY '...';
+//   GRANT SELECT ON `{:db_name:}`.* TO '{:db_user:}_api'@'{:db_host:}';
+// const DB_CONFIG_API = [
+//     'host' => '127.0.0.1:3306',
+//     'user' => '{:db_user:}_api',
+//     'pass' => '...',
+//     'db_name' => '{:db_name:}',
+// ];
+
 const GRPC_NODE = '{:grpc_node:}';
 
 // Do not forget to add proper RPC URL(s) to db table rpc_list: chain_id=>rpc_url
@@ -52,14 +63,16 @@ const EVM_THROTTLING = {:evm_throttling:};
 
 // Checkpoints fetched and persisted per database transaction. Bounds how much
 // work is lost if an endpoint dies mid-run: at most one chunk, since the ascending
-// walk resumes from the highest stored index.
+// walk resumes from the highest stored index. Each chunk is read in two JSON-RPC
+// batch requests (one at a time from an endpoint that does not answer batches).
 const EVM_BATCH_SIZE = {:evm_batch_size:};
 
 // Zcash network this deployment speaks. MUST match the circuit the prover was built with:
 //   'mainnet' -> plain `cargo prove build`               (marker zNS:1:)
 //   'testnet' -> `cargo prove build --features testnet`  (marker tzNS:1:)
 // Also passed to rust_tx_scanner as --network, so the viewing key and the scanner agree.
-// Derived from the INCOME_WALLET_VIEW_KEY prefix below (uview1…) when this file was generated.
+// Fixed to mainnet in this template, as INCOME_WALLET and its viewing key below are (u1…, uview1…):
+// a testnet deployment sets all three itself (utest1…, uviewtest1…).
 const COIN_NETWORK = 'mainnet';
 
 const INCOME_WALLET = 'u1nlded5cat3n9r4m0tpxr5a7sy3emccvaun7n4x9w848qa7ncl4eg5v2zyat4kevaa4fwfq0unwj3vnczfax3s9rutma43dckgqss8qrg';
@@ -71,3 +84,8 @@ const NOTIFY_TG_BOT_KEY = '{:notify_tg_bot_key:}';
 const NOTIFY_TG_USER_ID = '{:notify_tg_user_id:}';
 
 const WORKLOGS_PATH = '{:logs_path:}';
+
+// The debug logs (*.debug.log in WORKLOGS_PATH) beside the error logs: the run-by-run record of
+// endpoint rotations, node lag, roots validated, payouts sent and alerts held back. false writes
+// the error logs only. Rotated with the others by the logrotate config.
+const DEBUG = {:debug:};

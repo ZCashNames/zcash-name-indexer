@@ -53,6 +53,13 @@ if (!defined('WORKLOGS_PATH')) {
     define('WORKLOGS_PATH', dirname(__DIR__, 2) . '/php-worklogs');
 }
 
+// The connection api.php uses: DB_CONFIG unless the release config gives one. The API never
+// writes, so it can have a user of its own that may only read (GRANT SELECT): a fault in the API
+// can then change nothing in the database. See config/release.inc.php.sample.
+if (!defined('DB_CONFIG_API')) {
+    define('DB_CONFIG_API', DB_CONFIG);
+}
+
 // --- EVM reorg safety -------------------------------------------------------------
 //
 // Both halves must refuse to treat an EVM block as settled until the chain says it is.
@@ -73,16 +80,82 @@ const EVM_FINALITY_FALLBACK_CONFIRMATIONS = 30;
 // whole measurement exists to avoid - a node reporting itself synced while sitting well
 // behind, because both sides of the comparison were frozen at the same value.
 const ANCHOR_CACHE_TTL_SEC = 30;
+// Where /v1.0/info keeps that root. A sync run that stores checkpoints deletes it, so the next request
+// reads the contract again rather than set the state the sync moves to against the root from before
+// them, and report a node that has just caught up as behind, for up to ANCHOR_CACHE_TTL_SEC.
+const ANCHORED_ROOT_CACHE_FILE = __DIR__ . '/resources/api_anchored_root_cache.txt';
+
+// The refresh of that root in /v1.0/info. One request reads the contract while it holds the
+// lock, each of its two EVM calls limited to ANCHOR_RPC_TIMEOUT_SEC rather than the 30 s the sync
+// allows; the others wait up to ANCHOR_LOCK_WAIT_SEC for its answer, checking every 0.1 s, and
+// report the root as unknown past it. A slow endpoint then holds a worker for seconds, not a
+// minute, and the requests waiting on it cannot fill the PHP-FPM pool for the other endpoints.
+const ANCHOR_RPC_TIMEOUT_SEC = 4.0;
+const ANCHOR_LOCK_WAIT_SEC = 2;
 
 // Internal Exceptions error codes
 const INT_EXC_API_ERROR = -97;
 const INT_EXC_DB = -98;
 const INT_EXC_FATAL = -99;
 
-// How long a held sync lock may live before it is reported as stalled. The lock file is
-// created when a run acquires the lock and unlinked when it releases it, so the file's
-// mtime is the start time of the run currently holding it.
+// How long a held sync lock may go without progress before it is reported as stalled. The
+// lock file is created when a run acquires the lock and unlinked when it releases it, and
+// the holder moves the file's mtime forward each time it gets further (see SyncProgress),
+// so the mtime is when the run currently holding it last made progress - the start time of
+// the run until its first step.
 const SYNC_LOCK_STALE_SEC = 600;
+// How often a running sync saves its place and refreshes the lock when it has got further.
+// Well under SYNC_LOCK_STALE_SEC, so a run that keeps moving is never taken for a stalled one.
+// The sync scans COIN_SYNC_BLOCK_STEP blocks at a time, and looks only after a whole step. The
+// tests set their own, as for SYNC_PROGRESS_LOG_SEC.
+if (!defined('SYNC_PROGRESS_SAVE_SEC')) {
+    define('SYNC_PROGRESS_SAVE_SEC', 60);
+}
+// How often a running sync logs how far it has got (indexer.debug).
+if (!defined('SYNC_PROGRESS_LOG_SEC')) {
+    define('SYNC_PROGRESS_LOG_SEC', 300);
+}
+// A stall is reported once, then again every this many seconds for as long as it lasts.
+// So is a node that does not follow the chain (watchNodeLag()), and a FATAL error of the sync that
+// repeats (fatalToBeTold()).
+const SYNC_STALL_REMIND_SEC = 21600;
+
+// Time limit of one call of the transaction scanner (rust_tx_scanner), past which it is stopped
+// (Rpc::execRawCommand()). The scanner sets none on its requests to the node, so a connection that
+// died mid-answer held the run - and the lock - forever. With it the run fails, and the next one
+// carries on from the place saved last. The longest call is the scan of one step, COIN_SYNC_BLOCK_STEP
+// blocks: a node that cannot serve one in this time needs a smaller step, which the error says. With
+// the 10 s the scanner then has to end, and the SYNC_PROGRESS_SAVE_SEC a sync may go between two
+// refreshes of the lock, under SYNC_LOCK_STALE_SEC: a call that hangs ends the run before the
+// watchdog takes it for a stalled one. The tests set their own.
+if (!defined('SCANNER_TIMEOUT_SEC')) {
+    define('SCANNER_TIMEOUT_SEC', 480);
+}
+
+// How old the node's newest block may be while the node counts as following the chain (nodeLag()).
+// Zcash makes a block every 25 seconds, so twenty minutes without one is a node that is not getting
+// them, not a quiet chain. Read against this server's clock.
+const INDEXER_NODE_STALE_SEC = 1200;
+// How long the node may go without following the chain - not answering, behind, giving blocks the
+// scanner cannot read, or its newest block older than INDEXER_NODE_STALE_SEC - before the admin is
+// told (watchNodeLag()). Long enough for a restart of the node, or for a network hiccup.
+const INDEXER_NODE_ALERT_SEC = 900;
+
+// How far behind the node's tip the pre-scan keeps, so the blocks it has passed stay as they are (see
+// PreScan). zcashd reorganises no more than 99 blocks (MAX_REORG_LENGTH, one block short of coinbase
+// maturity). Zebra keeps a window of 1000 blocks it can still roll back (MAX_BLOCK_REORG_HEIGHT), a
+// policy of the node, not a rule of consensus, and the same count of NU7's 25-second blocks. A
+// reorganisation deeper than this shows in the hash of the block the pre-scan reached, which then
+// starts again from the last checkpoint.
+const COIN_MAX_REORG_DEPTH = 100;
+// How long one sync run may pre-scan (see PreScan). A run catching up on a long stretch then hands
+// the lock back, and the next one takes a new checkpoint within minutes. It stops after the first
+// step of the scan (one call of the scanner, up to COIN_SYNC_BLOCK_STEP blocks) scanned past that
+// time, and the first step is always scanned, so 0 makes one step a run - and the first reads one
+// block. A deployment's config may set its own.
+if (!defined('PRESCAN_MAX_SEC')) {
+    define('PRESCAN_MAX_SEC', 240);
+}
 
 const INDEXER_DB_TABLES = ['checkpoints', 'domains', 'domains_history', 'params', 'marketplace'];
 
@@ -90,8 +163,9 @@ const INDEXER_DB_TABLES = ['checkpoints', 'domains', 'domains_history', 'params'
 const PARAM_LAST_PROCESSED_COIN_BLOCK = 'last_processed_coin_block';
 // Present while the sync is stopped (see syncStopped()): an on-chain epoch this node has not been
 // updated for raises INT_EXC_FATAL marked :EPOCH-STOP:, and is then held here instead of failing
-// - and alerting - on every run. Stored as the on-chain epoch that raised it, and lifted as soon
-// as the config's expected_epoch reaches it, i.e. once the operator has reviewed that epoch.
+// - and alerting - on every run. Stored as the on-chain epoch that raised it - the lower of two
+// endpoints' readings, as one endpoint alone never makes a stop - and lifted as soon as the
+// config's expected_epoch reaches it, i.e. once the operator has reviewed that epoch.
 // Earlier code stored the expected_epoch instead, so a node updated before its epoch came into
 // force stopped for good; read the same way, that stop is not above expected_epoch, so it is
 // lifted and the next run checks the chain again.
@@ -109,6 +183,40 @@ const PARAM_STATE_EPOCH = 'state_epoch';
 // operator is told once rather than on every run, and removed by the first run that finds the
 // chain at that epoch.
 const PARAM_EPOCH_WAIT = 'epoch_wait';
+// Present while the ZCash node does not follow the chain (see watchNodeLag()): since when, and
+// when the admin was last told about it (absent until then). Removed by the first run that
+// finds it following the chain again.
+const PARAM_NODE_LAG_SINCE = 'node_lag_since';
+const PARAM_NODE_LAG_TOLD = 'node_lag_told';
+// Present while a FATAL error the admin was told about may still repeat (see fatalToBeTold()): the
+// CRC-32 of its message, and when they were told. A sync run every minute that fails the same way
+// tells it again only every SYNC_STALL_REMIND_SEC; another message is told at once. Removed by the
+// first run that ends without an error.
+const PARAM_FATAL_TOLD_HASH = 'fatal_told_hash';
+const PARAM_FATAL_TOLD_TS = 'fatal_told_ts';
+// The place the pre-scan has reached past the last checkpoint (see PreScan): the block it has
+// scanned to, the last 32 bits of that block's hash (`value` holds an unsigned 32-bit integer),
+// and the PARAM_LAST_PROCESSED_COIN_BLOCK it was reached from - "no block up to here carries a
+// command" holds only for the state as of that block. Absent until the first pre-scan, and
+// removed when the node no longer has that block.
+const PARAM_PRESCAN_BLOCK = 'prescan_block';
+const PARAM_PRESCAN_HASH32 = 'prescan_hash32';
+const PARAM_PRESCAN_BASE = 'prescan_base';
+
+// The most items one page of an API list may hold (getParamCount()). Served to clients by the
+// registrar's getPaymentAddress, so they need not hardcode it.
+const API_MAX_COUNT = 100;
+
+// The most names one reverse or owner lookup answers with, and its default: each name costs a
+// Merkle proof from rr-proxy. A longer list is read in pages, each `after` the last name of the
+// one before (see api/v1.0/resolve.php).
+const API_RESOLVE_MAX_COUNT = 500;
+
+// A resolve whose rows and proofs come from two sides of a sync commit (see api/v1.0/resolve.php)
+// is read again, up to this many times in all, this long apart: the tree and MySQL commit within
+// milliseconds of each other.
+const API_RESOLVE_STATE_ATTEMPTS = 3;
+const API_RESOLVE_STATE_RETRY_USEC = 100_000;
 
 // API Errors
 const API_ERROR_INTERNAL = 'Internal Error';
@@ -116,8 +224,10 @@ const API_ERROR_WRONG_API_METHOD = 'Wrong API method';
 const API_ERROR_INVALID_INCOMING_JSON = 'Invalid incoming JSON';
 const API_ERROR_WRONG_INCOMING_PARAM_VALUE = 'One or several params provided have wrong value';
 const API_ERROR_NOT_FOUND = 'Domain not found';
+const API_ERROR_STATE_CHANGING = 'The names are being updated, repeat the request';
 
-// DEBUG (write debug log)
+// DEBUG (write debug log): set in the release config (see config/release.inc.php.sample). A config
+// made before it was there keeps the debug logs, as it always did.
 if (!defined('DEBUG')) {
     define('DEBUG', true);
 }

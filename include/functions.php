@@ -3,8 +3,12 @@
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
 use Indexer\Database;
+use Indexer\PreScan;
+use Indexer\Rpc;
+use Indexer\RpcException;
 use Indexer\RustRocksDBProxy;
 use Indexer\SparseMerkleTree;
+use Telegram\Bot\Api;
 
 function logEvent(string $text, string $tag = '', string $file = 'debug'): void
 {
@@ -17,7 +21,9 @@ function logEvent(string $text, string $tag = '', string $file = 'debug'): void
     }
 }
 
-function apiAnswer(string $head, string|array|int $data): void
+// stdClass for an answer that must read as an object even when it is empty: json_encode() turns
+// an empty array into [].
+function apiAnswer(string $head, string|array|int|stdClass $data): void
 {
     if ($head === 'error') {
         $data = [
@@ -36,9 +42,14 @@ function apiAnswer(string $head, string|array|int $data): void
     exit;
 }
 
-function getParamCount(mixed $input, int $def = 20, int $max = 100): int
+function getParamCount(mixed $input, int $def = 20, int $max = API_MAX_COUNT): int
 {
-    if (($count = (int)($input ?? 0)) < 0) {
+    // An integer, or a string of digits. Nothing else is taken for a count: a cast read "10abc"
+    // as 10, 1.9 as 1, true and any array as 1.
+    if (is_string($input) && ctype_digit($input)) {
+        $input = (int)$input;
+    }
+    if (!is_int($count = $input ?? 0) || $count < 0) {
         apiAnswer('error', API_ERROR_WRONG_INCOMING_PARAM_VALUE);
     }
 
@@ -49,6 +60,23 @@ function getParamCount(mixed $input, int $def = 20, int $max = 100): int
     }
 
     return $count;
+}
+
+/**
+ * A block height from a request (0: none). An integer, or a string of digits, the way a count is
+ * taken (getParamCount()): a cast read "12abc" as 12 and any array as 1, and 0 or less as no
+ * height given. Nineteen digits and more are refused rather than cut to PHP_INT_MAX.
+ */
+function getParamBlock(mixed $input): int
+{
+    if (is_string($input) && ctype_digit($input) && strlen(ltrim($input, '0')) <= 18) {
+        $input = (int)$input;
+    }
+    if (!is_int($input) || $input < 0) {
+        apiAnswer('error', API_ERROR_WRONG_INCOMING_PARAM_VALUE);
+    }
+
+    return $input;
 }
 
 function getParams(array $params, Database $db): array
@@ -162,6 +190,43 @@ function resetIndexerState(Database $db, RustRocksDBProxy $rocksDb): void
 }
 
 /**
+ * Has the sync scan the range of the next checkpoint whole again, from the checkpoint before it:
+ * the place of the pre-scan is dropped (PreScan::drop()), and PARAM_LAST_PROCESSED_COIN_BLOCK, which
+ * a run may have moved on inside the range (see SyncProgress), goes back to that checkpoint's block.
+ *
+ * For when what was found of the blocks past the checkpoint - that none of them up to there carries
+ * a command - can no longer be trusted: the root check failed on a range not scanned whole from its
+ * checkpoint, or the rules changed (a new epoch).
+ *
+ * A FATAL root error makes every run scan the range whole again, until it is put right - as every
+ * run did before SyncProgress saved the place inside a range.
+ *
+ * @param Database $db not in an XA transaction: what is written here has to stay
+ * @param int $rangeFrom the block the range was scanned after, or any block of it before that: the
+ *        run's own saves (SyncProgress) may have moved PARAM_LAST_PROCESSED_COIN_BLOCK on since
+ * @return int the block of the checkpoint, PARAM_LAST_PROCESSED_COIN_BLOCK now
+ * @throws RuntimeException
+ */
+function rescanFromCheckpoint(Database $db, int $rangeFrom): int
+{
+    if (($qr = $db->doSelect(
+        'checkpoints',
+        ['block_id'],
+        ['block_id' => ['sign' => '<=', 'value' => $rangeFrom]],
+        'ORDER BY `block_id` DESC LIMIT 1'
+    )) === false) {
+        throw new RuntimeException('Can\'t query the checkpoint of the range', INT_EXC_DB);
+    }
+    // The genesis checkpoint is always there, at or below any block the sync has reached
+    $checkpointBlock = $qr->num_rows === 1 ? $qr->fetch_assoc()['block_id'] : $rangeFrom;
+
+    PreScan::drop($db);
+    setParams([PARAM_LAST_PROCESSED_COIN_BLOCK => $checkpointBlock], $db);
+
+    return $checkpointBlock;
+}
+
+/**
  * @param string $type
  * @param Database $db
  * @return array
@@ -215,7 +280,7 @@ function checkUncommitedXATX(string $type, Database $db, SparseMerkleTree $smt, 
             }
 
             logEvent(
-                'New data from last uncommited TX has been ' . ($txCommand === 'COMMIT' ? ' commited' : 'reverted'),
+                'New data from last uncommited TX has been ' . ($txCommand === 'COMMIT' ? 'commited' : 'reverted'),
                 'DB Consistency',
                 $logfileName
             );
@@ -314,4 +379,215 @@ function doHttpRequest(string $url, array $data, string $method = 'POST', array 
     }
 
     return null;
+}
+
+/**
+ * Why the node does not follow the chain now, or null when it does.
+ *
+ * Synced once is not synced now, and a node left behind goes on answering with the blocks it has.
+ * What the node says about itself is checked, and that its newest block is a recent one the scanner
+ * can read: after a network upgrade it does not know, the scanner reads none. The age is read
+ * against this server's clock, which must therefore be right (NTP).
+ *
+ * @param Rpc $gRpc
+ * @param int $staleSec how old the newest block of a node that follows the chain may be
+ * @return string|null
+ * @throws RpcException when the node does not answer, or the scanner cannot read its newest block
+ * @throws GuzzleException|RuntimeException|JsonException
+ */
+function nodeLag(Rpc $gRpc, int $staleSec): ?string
+{
+    $status = $gRpc->getSyncStatus();
+    $height = $status['block_height'];
+    $time = $gRpc->scanTXRange($height, 1, true)[$height]['time'] ?? null;
+    if (!is_int($time)) {
+        throw new RuntimeException('RPC: Something is wrong with the scan of the newest block ' . $height);
+    }
+    $newest = 'its newest block, #' . $height . ', is from ' . gmdate('Y-m-d H:i:s', $time) .
+        ' UTC, ' . intdiv(max(0, time() - $time), 60) . ' min ago';
+
+    if (!$status['is_synced']) {
+        return 'The node is still syncing (block ' . $height . ' of ' . $status['estimated_height'] . '): ' . $newest . '.';
+    }
+
+    if (time() - $time > $staleSec) {
+        return 'The node is behind: ' . $newest . ' (more than ' . intdiv($staleSec, 60) . ' min). ' .
+            'Is the server\'s clock right?';
+    }
+
+    return null;
+}
+
+/**
+ * The message of an error from sending to Telegram, fit for a log: without the bot token. When
+ * Telegram can't be reached, the SDK's message ends with the URL it called, and the token is in
+ * it (.../bot<token>/sendMessage).
+ *
+ * @param string $message
+ * @param string $token the bot token to take out
+ * @return string
+ */
+function telegramErrorText(string $message, string $token = NOTIFY_TG_BOT_KEY): string
+{
+    if ($token === '') {
+        return $message;
+    }
+
+    return str_replace([$token, rawurlencode($token)], '<bot token>', $message);
+}
+
+/**
+ * Sends a message to the admin's Telegram, when one is configured (NOTIFY_*). Every message to
+ * the admin of the indexer, the registrar and the registrar API goes through here. A failure to
+ * send is only logged, without the bot token: no message is worth stopping the caller over.
+ *
+ * @param string $text
+ * @param string $logFile where a failure to send is logged
+ * @return void
+ */
+function sendTelegram(string $text, string $logFile): void
+{
+    if (NOTIFY_TYPE !== 'telegram' || NOTIFY_TG_BOT_KEY === '' || NOTIFY_TG_USER_ID === '') {
+        return;
+    }
+
+    try {
+        $telegram = new Api(NOTIFY_TG_BOT_KEY);
+        $telegram->sendMessage([
+            'chat_id' => NOTIFY_TG_USER_ID,
+            // Telegram refuses a message over 4096 characters.
+            'text' => mb_substr($text, 0, 4000),
+        ]);
+    } catch (Throwable $e) {
+        logEvent(telegramErrorText($e->getMessage()), 'Telegram sending error', $logFile);
+    }
+}
+
+/**
+ * Sends a message to the indexer's admin, when Telegram is configured (NOTIFY_*). A failure to
+ * send is only logged: no message is worth stopping the sync over.
+ *
+ * @param string $text
+ * @return void
+ */
+function notifyIndexerAdmin(string $text): void
+{
+    sendTelegram(PROJECT_NAME . ' Name Indexer: ' . $text, 'indexer.debug');
+}
+
+/**
+ * Whether the admin is to be told about a FATAL error of the sync now; if so, it is recorded that
+ * they were. The same message is told once, then again every SYNC_STALL_REMIND_SEC while the sync
+ * keeps failing with it - it was told on every run, every minute, for an error that lasts until
+ * someone acts on it - and another message is told at once. clearFatalTold() forgets it once a
+ * run ends without an error. Recorded in params, so it outlives a recreated container.
+ *
+ * On a connection of its own: the sync's may be inside the XA transaction the error broke off,
+ * where nothing else can be written. When the record cannot be read or written, the admin is told,
+ * as before.
+ *
+ * @param string $message the error's message
+ * @return bool
+ */
+function fatalToBeTold(string $message): bool
+{
+    $db = new Database();
+    try {
+        $hash = crc32($message);
+        $held = getParams([PARAM_FATAL_TOLD_HASH, PARAM_FATAL_TOLD_TS], $db);
+        if (($held[PARAM_FATAL_TOLD_HASH] ?? null) === $hash &&
+            time() - ($held[PARAM_FATAL_TOLD_TS] ?? 0) < SYNC_STALL_REMIND_SEC) {
+            logEvent($message, 'Held alert', 'indexer.debug');
+            return false;
+        }
+        setParams([PARAM_FATAL_TOLD_HASH => $hash, PARAM_FATAL_TOLD_TS => time()], $db);
+    } catch (Throwable $e) {
+        logEvent($e->getMessage(), 'Holding the alert failed', 'indexer.error');
+    } finally {
+        $db->free();
+    }
+
+    return true;
+}
+
+/**
+ * Forgets the FATAL error fatalToBeTold() last told about: called by a run that ends without an
+ * error, so the next FATAL error is told at once, even with the same message.
+ *
+ * @param Database $db
+ * @return void
+ * @throws RuntimeException
+ */
+function clearFatalTold(Database $db): void
+{
+    if (getParams([PARAM_FATAL_TOLD_HASH], $db) !== [] && $db->doDelete(
+        'params',
+        ['param' => ['sign' => 'IN', 'value' => [PARAM_FATAL_TOLD_HASH, PARAM_FATAL_TOLD_TS]]]
+    ) === false) {
+        throw new RuntimeException('Failed to clear the FATAL error told about', INT_EXC_DB);
+    }
+}
+
+/**
+ * Tells the indexer's admin about a node that does not follow the chain (nodeLag()): once that has
+ * lasted INDEXER_NODE_ALERT_SEC, again every SYNC_STALL_REMIND_SEC while it lasts, and once more
+ * when the node follows the chain again. Logged on every run meanwhile.
+ *
+ * Such a node holds the sync back, and never makes it wrong. The sync takes a range of blocks only
+ * up to a checkpoint the chain has anchored, and commits it only once it gives that checkpoint's
+ * root, so the state served is always one the anchor contract attests to. What a node left behind
+ * costs is the next checkpoint: /v1.0/info reports indexer_synced false as soon as the chain
+ * anchors one the node does not reach. A node that has no peers while nothing new is anchored
+ * misses nothing yet, so the sync and /v1.0/info carry on as they are, and only the admin is told,
+ * before it comes to that.
+ *
+ * Since when it lasts, and when the admin was last told, are held in params like the rest of the
+ * sync's state, so they outlive a recreated container.
+ *
+ * @param string|null $lag why the node does not follow the chain (nodeLag(), and what the sync finds
+ *        besides), or null when it does
+ * @param Database $db
+ * @return void
+ * @throws RuntimeException
+ */
+function watchNodeLag(?string $lag, Database $db): void
+{
+    $now = time();
+    $held = getParams([PARAM_NODE_LAG_SINCE, PARAM_NODE_LAG_TOLD], $db);
+    $since = $held[PARAM_NODE_LAG_SINCE] ?? null;
+    $told = $held[PARAM_NODE_LAG_TOLD] ?? null;
+
+    if ($lag === null) {
+        if ($since === null) {
+            return;
+        }
+        if ($db->doDelete(
+            'params',
+            ['param' => ['sign' => 'IN', 'value' => [PARAM_NODE_LAG_SINCE, PARAM_NODE_LAG_TOLD]]]
+        ) === false) {
+            throw new RuntimeException('Failed to clear the node lag', INT_EXC_DB);
+        }
+        if ($told !== null) {
+            $text = 'The ZCash node follows the chain again, after ' . intdiv($now - $since, 60) . ' min.';
+            logEvent($text, 'Node', 'indexer.debug');
+            notifyIndexerAdmin($text);
+        }
+        return;
+    }
+
+    logEvent($lag, 'Node', 'indexer.error');
+    $save = [];
+    if ($since === null) {
+        $since = $save[PARAM_NODE_LAG_SINCE] = $now;
+    }
+    if ($now - $since >= INDEXER_NODE_ALERT_SEC && ($told === null || $now - $told >= SYNC_STALL_REMIND_SEC)) {
+        notifyIndexerAdmin(
+            $lag . ' It has lasted ' . intdiv($now - $since, 60) . ' min. The sync goes on with the blocks it can ' .
+            'read, and /v1.0/info reports indexer_synced false once the chain anchors a checkpoint the node does not reach.'
+        );
+        $save[PARAM_NODE_LAG_TOLD] = $now;
+    }
+    if ($save !== []) {
+        setParams($save, $db);
+    }
 }
