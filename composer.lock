@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "a8831018a241df99eb23084e15a497dc",
+    "content-hash": "cd1aaafb7dafd8497926c5d1ca4410b2",
     "packages": [
         {
             "name": "alexxiy/web3.php",
@@ -3958,7 +3958,7 @@
     "prefer-stable": false,
     "prefer-lowest": false,
     "platform": {
-        "php": ">=8.5",
+        "php": ">=8.6",
         "ext-mysqli": "*",
         "ext-sodium": "*",
         "ext-bcmath": "*",
