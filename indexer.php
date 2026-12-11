@@ -449,6 +449,12 @@ try {
         watchNodeLag($watchedLag, $db);
     }
 
+    // The block hashes of the history rows of a node set up before 1.4.0 (see fillBlockHashes()),
+    // asked only of a node that follows the chain.
+    if ($nodeLag === null) {
+        fillBlockHashes($gRpc, $db);
+    }
+
     // syncing blockchain to the latest checkpoint, validating commands, update domains DB and SMT root
     if ($checkpoint['block_id'] > $params[PARAM_LAST_PROCESSED_COIN_BLOCK]) {
         logEvent(

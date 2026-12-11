@@ -20,7 +20,10 @@
 // The progress lines of a range begun past the place count from there. Two checkpoints synced in one
 // run, the place between them: the first leaves nothing to scan, the second is scanned from the
 // place on. A node that does not follow the chain gets no pre-scan. PreScan::run() itself refuses a
-// database without its last processed block.
+// database without its last processed block. The history rows the sync writes carry their block's
+// hash, as the scanner gave it, and those of a node set up before 1.4.0 get it filled in by the next
+// run, COIN_MAX_REORG_DEPTH below the node's tip (fillBlockHashes()), all of a run's blocks or none
+// of them.
 
 require __DIR__ . '/bootstrap.php';
 
@@ -192,6 +195,33 @@ try {
     check($place() === [1400, 1200, $hash32('1400')], 'then pre-scanned from 1200 to 1400, COIN_MAX_REORG_DEPTH below the tip');
     check($steps === [[1149, 52], [1201, 1], [1201, 101], [1301, 100]],
         'blocks 1150 to 1200 in one step, then 1201 to 1400; none past the pre-scan\'s end');
+
+    section('the block hashes of the history rows (fillBlockHashes())');
+    $hashes = static fn(): array => $db->query('SELECT domain_name, domain_block_id, domain_block_hash FROM domains_history
+        ORDER BY domain_block_id')->fetch_all();
+    check($hashes() === [['aaa.zcash', 1150, hash('sha256', 'block 1150')], ['bbb.zcash', 1190, hash('sha256', 'block 1190')]],
+        'the sync writes each row with the hash of its block');
+    // The rows of a node set up before 1.4.0: no hash. And one fewer than COIN_MAX_REORG_DEPTH blocks
+    // below the node's tip, whose block may yet be reorganised away.
+    $db->query("UPDATE domains_history SET domain_block_hash = ''");
+    $db->query("INSERT INTO domains_history (domain_name, domain_block_id, domain_ts, target_address, owner_pubkey, domain_tx, op,
+        nonce, price) VALUES ('young.zcash', 1450, 1, '" . address(0) . "', '" . $A['pub'] . "', '" . hash('sha256', 'tx young') . "',
+        'REG', 1, 0)");
+    $setNode(['bad' => ['blockhash 1190' => '7']]);
+    $log = $run();
+    check(str_contains($log, 'Got wrong \'blockhash\' response: "7"') && $hashes() === [['aaa.zcash', 1150, ''], ['bbb.zcash', 1190, ''],
+        ['young.zcash', 1450, '']], 'a wrong hash of the scanner for one block: refused, and none filled in');
+    $setNode(['bad' => []]);
+    $log = $run();
+    check($noError($log) && str_contains($log, 'The block hash of 2 block(s) filled in'), 'filled in by the next run, and told');
+    check($hashes() === [['aaa.zcash', 1150, hash('sha256', 'block 1150')], ['bbb.zcash', 1190, hash('sha256', 'block 1190')],
+        ['young.zcash', 1450, '']], 'blocks 1150 and 1190; not block 1450, less than COIN_MAX_REORG_DEPTH below the tip');
+    check(in_array('blockhash 1150', $calls, true) && in_array('blockhash 1190', $calls, true) &&
+        !in_array('blockhash 1450', $calls, true), 'each hash asked of the scanner, none for block 1450');
+    $log = $run();
+    check($noError($log) && !str_contains($log, 'block(s) filled in'), 'the run after it: nothing to fill in yet');
+    $db->query("DELETE FROM domains_history WHERE domain_name = 'young.zcash'");
+    check($place() === [1400, 1200, $hash32('1400')] && $param('last_processed_coin_block') === 1200, 'the sync as it was');
 
     section('the node reorganised below the place (deeper than COIN_MAX_REORG_DEPTH)');
     $setNode(['fork' => 1350, 'branch' => 'b']);
