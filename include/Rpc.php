@@ -8,7 +8,6 @@ use JsonException;
 
 class Rpc
 {
-    protected array|null $gRpcList;
     protected string $command;
 
     public const string TX_SCANNER_BIN = __DIR__ . '/../resources/rust_tx_scanner';
@@ -36,26 +35,35 @@ class Rpc
      * @param string $gRpcNode Explicit node, e.g. "host:port". Defaults to the configured
      *                         GRPC_NODE; only when that is blank does the public node-list
      *                         service get consulted.
+     * @param int $timeoutSec how long one call of the scanner may take (see execRawCommand()):
+     *                        SCANNER_TIMEOUT_SEC, which a scan of COIN_SYNC_BLOCK_STEP blocks needs,
+     *                        unless the caller asks for less
      */
     public function __construct(
-        protected string $gRpcNode = ''
+        protected string $gRpcNode = '',
+        protected int $timeoutSec = SCANNER_TIMEOUT_SEC
     ) {
     }
 
     /**
-     * A lightwalletd node from the public node list, for when no GRPC_NODE is configured: one of
-     * the five with the best uptime over 7 days, then latency, picked at random.
+     * The public lightwalletd/Zaino nodes of a network, from the node list service (NODE_LIST_URL,
+     * Nodus), the most reliable first: by their uptime over the last 30 days counted from when the
+     * list first saw them (`up_30d_c`), then by latency. Counted that way, a node the list has known
+     * for a week ranks below one up for the whole month, rather than with it, as its own uptime
+     * figures would have it: a node is not taken for reliable, nor for one of a quorum, as soon as
+     * it is listed. Only nodes the scanner can be pointed at: gRPC (the list has P2P nodes too), no
+     * .onion (the scanner has no Tor), a host name or IPv4 address and a port.
      *
-     * @param string $network the Zcash network the node must serve, in COIN_NETWORK's vocabulary.
+     * @param string $network the Zcash network the nodes must serve, in COIN_NETWORK's vocabulary.
      *                        A node of the other network answers too, with blocks the scanner
      *                        parses under the wrong consensus rules - see txScannerPath().
-     * @return string
+     * @return list<array{host: string, port: int, uptime: float, latency: float}>
      * @throws GuzzleException|RuntimeException|JsonException
      */
-    protected function getPublicGRPCNode(string $network = COIN_NETWORK): string
+    public static function publicNodes(string $network = COIN_NETWORK): array
     {
-        $this->gRpcList = doHttpRequest(
-            'https://nodus.alexxiy.top/api/v1.0/nodes',
+        $answer = doHttpRequest(
+            NODE_LIST_URL,
             [
                 // The list names networks as zcashd's chain names do.
                 'chain' => match ($network) {
@@ -63,30 +71,57 @@ class Rpc
                     'testnet' => 'test',
                     default => throw new RuntimeException('RPC: no gRPC node list for network "' . $network . '"'),
                 },
-                // More than the five kept below: the list holds P2P nodes as well, which the
-                // scanner cannot talk to.
-                'count' => 20,
-                'order_uptime' => '7d',
-                'order_latency' => true,
+                // The online nodes only (the list's default), with all their data: `up_30d_c` is
+                // only there.
+                'include_data' => true,
+                'count' => 200,
             ],
             'JSON'
         );
-        if ($this->gRpcList === null) {
-            throw new RuntimeException('RPC: Can\'t get gRPC node list from list provider');
+        if (!is_array($answer['nodes'] ?? null)) {
+            throw new RuntimeException('RPC: Can\'t get the node list from ' . NODE_LIST_URL);
         }
-        $this->gRpcList = array_slice(
-            array_values(array_filter(
-                $this->gRpcList['nodes'] ?? [],
-                static fn(mixed $node): bool => ($node['protocol'] ?? null) === 'grpc'
-            )),
-            0,
-            5
-        );
-        if ($this->gRpcList === []) {
+        $nodes = [];
+        foreach ($answer['nodes'] as $node) {
+            // What the list says goes into the scanner's command line (quoted there): a node of
+            // it that is not plainly a host and a port is left out.
+            if (!is_array($node) || ($node['protocol'] ?? null) !== 'grpc' ||
+                !is_string($host = $node['host'] ?? null) || !is_int($port = $node['port'] ?? null) ||
+                $port < 1 || $port > 65535 ||
+                !(is_int($node['up_30d_c'] ?? null) || is_float($node['up_30d_c'] ?? null)) ||
+                !(is_int($node['latency'] ?? null) || is_float($node['latency'] ?? null))) {
+                continue;
+            }
+            $host = strtolower($host);
+            if ((preg_match('/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/D', $host) !== 1 &&
+                    filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) ||
+                str_ends_with($host, '.onion')) {
+                continue;
+            }
+            $nodes[] = ['host' => $host, 'port' => $port, 'uptime' => (float)$node['up_30d_c'], 'latency' => (float)$node['latency']];
+        }
+        usort($nodes, static fn(array $a, array $b): int => [$b['uptime'], $a['latency']] <=> [$a['uptime'], $b['latency']]);
+
+        return $nodes;
+    }
+
+    /**
+     * A lightwalletd node from the public node list, for when no GRPC_NODE is configured: one of
+     * the five most reliable (publicNodes()), picked at random, so that the indexers which take
+     * one do not all read the same node.
+     *
+     * @param string $network see publicNodes()
+     * @return string
+     * @throws GuzzleException|RuntimeException|JsonException
+     */
+    protected function getPublicGRPCNode(string $network = COIN_NETWORK): string
+    {
+        $nodes = array_slice(self::publicNodes($network), 0, 5);
+        if ($nodes === []) {
             throw new RuntimeException('RPC: the list provider has no ' . $network . ' gRPC node');
         }
-        $gRPCRandomNode = $this->gRpcList[array_rand($this->gRpcList)];
-        return $gRPCRandomNode['host'] . ':' . $gRPCRandomNode['port'];
+        $node = $nodes[array_rand($nodes)];
+        return $node['host'] . ':' . $node['port'];
     }
 
     /**
@@ -123,33 +158,34 @@ class Rpc
             $this->command = self::txScannerPath() . ' --grpc ' . escapeshellarg($this->gRpcNode);
         }
 
-        return self::execRawCommand($this->command . ' ' . $command);
+        return self::execRawCommand($this->command . ' ' . $command, $this->timeoutSec);
     }
 
     /**
      * @param string $command
+     * @param int $timeoutSec how long the scanner may take
      * @return string
      * @throws RuntimeException
      */
-    protected static function execRawCommand(string $command): string
+    protected static function execRawCommand(string $command, int $timeoutSec = SCANNER_TIMEOUT_SEC): string
     {
         $exitCode = 0;
         $output = [];
         // The scanner puts no time limit on its requests to the node, so one whose connection died
-        // mid-answer held the run - and its lock - forever. It is told to stop past
-        // SCANNER_TIMEOUT_SEC (SIGTERM, which ends it at once), and killed 10 s later if it has not.
+        // mid-answer held the run - and its lock - forever. It is told to stop past $timeoutSec
+        // (SIGTERM, which ends it at once), and killed 10 s later if it has not.
         $started = hrtime(true);
-        exec('/usr/bin/timeout -k 10 ' . SCANNER_TIMEOUT_SEC . ' ' . $command . ' 2>&1', $output, $exitCode);
+        exec('/usr/bin/timeout -k 10 ' . $timeoutSec . ' ' . $command . ' 2>&1', $output, $exitCode);
 
         $outputStr = implode(PHP_EOL, $output);
         // 124: stopped by timeout. 137: killed, by timeout after those 10 s, or from outside (the
         // OOM killer) - which the time it took tells apart.
-        if ($exitCode === 124 || ($exitCode === 137 && hrtime(true) - $started >= SCANNER_TIMEOUT_SEC * 1e9)) {
+        if ($exitCode === 124 || ($exitCode === 137 && hrtime(true) - $started >= $timeoutSec * 1e9)) {
             throw new RpcException(
                 $command,
-                'The scanner did not finish within ' . SCANNER_TIMEOUT_SEC . ' s and was stopped. Either the ' .
-                'node did not answer, or it cannot serve a scan of COIN_SYNC_BLOCK_STEP blocks in that time, ' .
-                'which then has to be smaller.' . ($outputStr === '' ? '' : ' Output: ' . $outputStr)
+                'The scanner did not finish within ' . $timeoutSec . ' s and was stopped. Either the ' .
+                'node did not answer, or it cannot serve what it was asked in that time: at most a scan of ' .
+                'COIN_SYNC_BLOCK_STEP blocks, which then has to be smaller.' . ($outputStr === '' ? '' : ' Output: ' . $outputStr)
             );
         }
         if ($exitCode !== 0) {

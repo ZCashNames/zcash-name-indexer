@@ -132,6 +132,12 @@ if (!defined('SCANNER_TIMEOUT_SEC')) {
     define('SCANNER_TIMEOUT_SEC', 480);
 }
 
+// The node list service (Nodus): where an indexer with no GRPC_NODE picks its node from, and the
+// registrar its own when it has none, and the nodes that confirm its payments (Rpc::publicNodes()).
+if (!defined('NODE_LIST_URL')) {
+    define('NODE_LIST_URL', 'https://nodus.alexxiy.top/api/v1.0/nodes');
+}
+
 // How old the node's newest block may be while the node counts as following the chain (nodeLag()).
 // Zcash makes a block every 25 seconds, so twenty minutes without one is a node that is not getting
 // them, not a quiet chain. Read against this server's clock.
