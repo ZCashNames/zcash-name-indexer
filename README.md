@@ -410,7 +410,7 @@ Use these standard commands from the directory containing your `docker-compose.y
 
 What the image already does, so the proxy does not need to:
 - **CORS**: every `/v1.0/*` answer carries `Access-Control-Allow-Origin: *`, and a preflight `OPTIONS` gets `204`, so a web wallet on any site can read it.
-- **List lookups**: `resolve/reverse` and `resolve/owner` (up to 500 names with proofs each), and `activity/owner` and `activity/address` (which read every change of every name a key or an address ever had), share one bucket for the whole node, 20 requests a second with bursts of 40; above that the answer is `429`. Name lookups are not limited.
+- **List lookups**: `resolve/reverse` and `resolve/owner` (up to 500 names with proofs each), `activity/owner` and `activity/address` (which read every change of every name a key or an address ever had), and a `search` for text of 65 letters and digits or more (which may be a Unified Address, checked by a scanner process when no name pointed at it), share one bucket for the whole node, 20 requests a second with bursts of 40; above that the answer is `429`. Name lookups are not limited.
 
 Behind a proxy every request reaches the container from the proxy's address, so a per-client limit belongs in the proxy.
 

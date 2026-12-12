@@ -225,6 +225,42 @@ try {
         !in_array('blockhash 1450', $calls, true), 'each hash asked of the scanner, none for block 1450');
     $log = $run();
     check($noError($log) && !str_contains($log, 'block(s) filled in'), 'the run after it: nothing to fill in yet');
+    // More blocks than are asked at once (FILL_BLOCK_HASHES_AT_ONCE, 5): in rounds, those of a round
+    // at once, and still all of them or none.
+    foreach (range(1151, 1157) as $i => $block) {
+        $db->query("INSERT INTO domains_history (domain_name, domain_block_id, domain_ts, target_address, owner_pubkey, domain_tx, op,
+            nonce, price) VALUES ('many.zcash', " . $block . ", 1, '" . address(0) . "', '" . $A['pub'] . "', '" .
+            hash('sha256', 'tx many ' . $block) . "', 'REG', " . ($i + 1) . ", 0)");
+    }
+    $many = static fn(): array => $db->query("SELECT domain_block_id, domain_block_hash FROM domains_history
+        WHERE domain_name = 'many.zcash' ORDER BY domain_block_id")->fetch_all();
+    $times = $idx . '/resources/fake_scanner.times';
+    $setNode(['bad' => ['blockhash 1157' => '7'], 'slow' => 0.5]);
+    $log = $run();
+    check(str_contains($log, 'Got wrong \'blockhash\' response: "7"') && array_column($many(), 1) === array_fill(0, 7, ''),
+        'a wrong hash in the second round: none filled in, those of the first round neither');
+    $setNode(['bad' => []]);
+    @unlink($times);
+    $log = $run();
+    check($noError($log) && str_contains($log, 'The block hash of 7 block(s) filled in') &&
+        $many() === array_map(static fn(int $b): array => [$b, hash('sha256', 'block ' . $b)], range(1151, 1157)),
+        'all seven filled in by the next run');
+    // The backfill's only: the run asks the hash of the pre-scan's place too.
+    $ran = [];
+    foreach (is_file($times) ? file($times, FILE_IGNORE_NEW_LINES) : [] as $line) {
+        [$block, $start, $end] = explode(' ', $line);
+        if ((int)$block >= 1151 && (int)$block <= 1157) {
+            $ran[] = [(float)$start, (float)$end];
+        }
+    }
+    $most = 0;
+    foreach ($ran as [$start]) {
+        $most = max($most, count(array_filter($ran, static fn(array $r): bool => $r[0] <= $start && $start < $r[1])));
+    }
+    check(count($ran) === 7 && $most === 5, 'asked five at a time, in two rounds (' . count($ran) . ' asked, ' . $most . ' at most at once)');
+    $setNode(['slow' => 0]);
+    @unlink($times);
+    $db->query("DELETE FROM domains_history WHERE domain_name = 'many.zcash'");
     $db->query("DELETE FROM domains_history WHERE domain_name = 'young.zcash'");
     check($place() === [1400, 1200, $hash32('1400')] && $param('last_processed_coin_block') === 1200, 'the sync as it was');
 

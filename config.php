@@ -82,7 +82,9 @@ const EVM_FINALITY_FALLBACK_CONFIRMATIONS = 30;
 const ANCHOR_CACHE_TTL_SEC = 30;
 // Where /v1.0/info keeps that root. A sync run that stores checkpoints deletes it, so the next request
 // reads the contract again rather than set the state the sync moves to against the root from before
-// them, and report a node that has just caught up as behind, for up to ANCHOR_CACHE_TTL_SEC.
+// them, and report a node that has just caught up as behind, for up to ANCHOR_CACHE_TTL_SEC. The root
+// is kept with the checkpoints it was read under, and served under those only: one a request read
+// before them and wrote after the sync deleted the file is not served either (see getAnchoredRoot()).
 const ANCHORED_ROOT_CACHE_FILE = __DIR__ . '/resources/api_anchored_root_cache.txt';
 
 // The refresh of that root in /v1.0/info. One request reads the contract while it holds the
@@ -179,6 +181,9 @@ if (!defined('PRESCAN_MAX_SEC')) {
 // (fillBlockHashes()): the rows of a node set up before 1.4.0. Each is a call of the scanner, a
 // process of its own, so a long history is filled in over a few runs rather than holding up one.
 const FILL_BLOCK_HASHES_MAX = 20;
+// How many of them are asked at once (Rpc::callEach()). A scanner process takes about 11 MB, and the
+// node is somebody else's: all 20 at once would take some 230 MB, and open 20 connections to it.
+const FILL_BLOCK_HASHES_AT_ONCE = 5;
 
 const INDEXER_DB_TABLES = ['checkpoints', 'domains', 'domains_history', 'params', 'marketplace'];
 

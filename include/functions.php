@@ -389,9 +389,9 @@ function doHttpRequest(string $url, array $data, string $method = 'POST', array 
  * The hash is the node's for the row's height, and only for heights at least COIN_MAX_REORG_DEPTH
  * blocks below its tip, which the node never replaces: there it is the block the sync read the
  * change in. A younger row waits for a later run. At most FILL_BLOCK_HASHES_MAX blocks a run, each
- * hash asked of the scanner on its own (Rpc::getBlockHash()), and all of them written by one
- * statement once every one is known, so a run fills in all of them or none. With nothing to fill,
- * a run costs one lookup by key.
+ * hash asked of the scanner on its own (Rpc::blockHashCommand()), FILL_BLOCK_HASHES_AT_ONCE of them
+ * at a time (Rpc::callEach()), and all of them written by one statement once every one is known, so
+ * a run fills in all of them or none. With nothing to fill, a run costs one lookup by key.
  *
  * @param Rpc $gRpc
  * @param Database $db
@@ -423,10 +423,21 @@ function fillBlockHashes(Rpc $gRpc, Database $db): int
     if ($blocks === []) {
         return 0;
     }
-    // 64 hex digits each, or getBlockHash() throws, and nothing is written.
+    // 64 hex digits each, or Rpc::blockHashAnswer() throws, and nothing is written. Asked at once, as
+    // many at a time as FILL_BLOCK_HASHES_AT_ONCE: one after another, a run waited for as many round
+    // trips to the node as there are blocks.
     $hashes = [];
-    foreach ($blocks as $block) {
-        $hashes[$block] = $gRpc->getBlockHash($block);
+    foreach (array_chunk($blocks, FILL_BLOCK_HASHES_AT_ONCE) as $round) {
+        $calls = [];
+        foreach ($round as $block) {
+            $calls[$block] = [$gRpc, Rpc::blockHashCommand($block), Rpc::blockHashAnswer(...)];
+        }
+        foreach (Rpc::callEach($calls) as $block => $hash) {
+            if ($hash instanceof Throwable) {
+                throw $hash;
+            }
+            $hashes[$block] = $hash;
+        }
     }
 
     // block => its hash, as a CASE: the heights are ints and the hashes 64 hex digits, and both go

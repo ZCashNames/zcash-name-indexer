@@ -14,6 +14,8 @@
 //   fork (int), branch     blocks from `fork` on are of another branch: their hashes are those of
 //                          "block <height> <branch>", where the others' are of "block <height>"
 //   bad ({call: text})     what to print for a call instead of its answer, the call as it is logged
+//   slow (float, 0)        how long a blockhash takes, in seconds; each then logs when it ran, as
+//                          "<block> <start> <end>", to fake_scanner.times (the rounds of fillBlockHashes())
 // Every call is logged to fake_scanner.calls, one line each, without the options.
 
 $state = json_decode((string)file_get_contents(__DIR__ . '/fake_scanner.json'), true, 16, JSON_THROW_ON_ERROR);
@@ -58,6 +60,11 @@ switch ($command) {
     case 'blockhash':
         if ((int)$args[1] > $tip) {
             $fail('block ' . $args[1] . ' is past the tip ' . $tip);
+        }
+        if (($state['slow'] ?? 0) > 0) {
+            $start = microtime(true);
+            usleep((int)($state['slow'] * 1e6));
+            file_put_contents(__DIR__ . '/fake_scanner.times', $args[1] . ' ' . $start . ' ' . microtime(true) . "\n", FILE_APPEND);
         }
         echo $hash((int)$args[1]) . "\n";
         break;
