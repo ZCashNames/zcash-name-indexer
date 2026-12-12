@@ -20,7 +20,8 @@ const DB_CONFIG = [
 // ];
 
 // The lightwalletd/Zaino node, host:port. Empty: one of the node list's (NODE_LIST_URL, see the
-// README), and for the registrar its most reliable.
+// README), and for the registrar its most reliable, none taken at its word: no node of your own is
+// needed. Set, it is only the node tried first.
 const GRPC_NODE = '{:grpc_node:}';
 
 // Do not forget to add proper RPC URL(s) to db table rpc_list: chain_id=>rpc_url

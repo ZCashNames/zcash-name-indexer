@@ -5,7 +5,8 @@
 // each network; the nodes kept - gRPC, a host name or IPv4 address and a port, no .onion, an uptime
 // and a latency that are numbers - and their order, by uptime over 30 days counted from when the list
 // first saw them, then by latency; one of the first five taken, GRPC_NODE when it is set without the
-// list asked; a list that fails, answers no list, or has no gRPC node.
+// list asked; whose node one is (Rpc::operator()), and the nodes of an operator left out of the pick
+// (Rpc::avoid()) while the list has others; a list that fails, answers no list, or has no gRPC node.
 
 const PORT_LIST = 18617;
 const NODE_LIST_URL = 'http://127.0.0.1:' . PORT_LIST . '/api/v1.0/nodes';
@@ -107,6 +108,36 @@ try {
     check($rpc->getGRpcNode() === $first && count($requests()) === $before + 1, 'taken once for the Rpc, the list asked once');
     check((new Rpc('node.example.com:9067'))->getGRpcNode() === 'node.example.com:9067' && count($requests()) === $before + 1,
         'GRPC_NODE set: that node, the list not asked');
+
+    section('whose node it is: its host\'s last two labels, or its address');
+    foreach ([
+        'eu.zec.rocks:443' => 'zec.rocks', 'https://Na.Zec.Rocks:443/' => 'zec.rocks', 'zec.rocks' => 'zec.rocks',
+        '203.0.113.5:443' => '203.0.113.5', '[2001:db8::1]:443' => '2001:db8::1', 'localhost:9067' => 'localhost',
+    ] as $node => $operator) {
+        check(Rpc::operator($node) === $operator, $node . ': ' . $operator . ', got ' . Rpc::operator($node));
+    }
+    check(Rpc::hostPort('https://Zec.Rocks:443/') === 'zec.rocks:443' && Rpc::hostPort('zec.rocks:443') === 'zec.rocks:443',
+        'host:port, lowercased, without a scheme');
+
+    section('an operator avoided: one of the first five of the others, while the list has others');
+    $taken = [];
+    for ($i = 0; $i < 40; $i++) {
+        $rpc = new Rpc('');
+        $rpc->avoid(crc32('example.com'));
+        $taken[$rpc->getGRpcNode()] = true;
+    }
+    check(array_diff(array_keys($taken), ['c.example.org:9067', '203.0.113.5:443', 'd.example.net:443', 'e.example.net:443']) === [] &&
+        count($taken) > 1, 'none of example.com\'s, one of the four others: ' . json_encode(array_keys($taken)));
+    $rpc = new Rpc('');
+    $rpc->avoid(null);
+    check(in_array($rpc->getGRpcNode(), $top5, true), 'none avoided: one of the first five, as before');
+    $list([$grpc('a.example.com', 443, 99, 5), $grpc('b.example.com', 443, 98, 5)]);
+    $rpc = new Rpc('');
+    $rpc->avoid(crc32('example.com'));
+    check(in_array($rpc->getGRpcNode(), ['a.example.com:443', 'b.example.com:443'], true), 'the list has no other: one of it all the same');
+    $rpc = new Rpc('node.example.com:9067');
+    $rpc->avoid(crc32('example.com'));
+    check($rpc->getGRpcNode() === 'node.example.com:9067', 'GRPC_NODE set: that node, whoever\'s it is');
 
     section('a list that fails, answers no list, or has no gRPC node');
     $answer(500, '');

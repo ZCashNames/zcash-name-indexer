@@ -16,7 +16,10 @@
 // node no longer has is dropped, and told; a run that breaks off keeps the steps it scanned;
 // PRESCAN_MAX_SEC ends a run's pre-scan, the first step - of one block - always scanned. A root
 // check that fails on a range begun past the place rolls the range back and drops the place, and
-// the next run scans the range whole: only then is it a FATAL error. A new epoch drops the place.
+// the next run scans the range whole: only then is it a FATAL error; read from a node of the node list
+// (GRPC_NODE empty), not even then, and the next run reads a node of another operator, FATAL when that
+// gives a wrong root too (PARAM_ROOT_MISMATCH_OPERATOR), the operator dropped once a root is right. A
+// new epoch drops the place.
 // The progress lines of a range begun past the place count from there. Two checkpoints synced in one
 // run, the place between them: the first leaves nothing to scan, the second is scanned from the
 // place on. A node that does not follow the chain gets no pre-scan. PreScan::run() itself refuses a
@@ -29,6 +32,7 @@ require __DIR__ . '/bootstrap.php';
 
 const EXPECTED = 2;
 const PORT_ANCHOR = 18621;
+const PORT_LIST = 18622;
 
 $tmp = getenv('TEST_TMP');
 $logs = $tmp . '/prescan-logs';
@@ -279,11 +283,43 @@ try {
         'the next run scans the range whole: then the error is FATAL');
     check($domains() === ['aaa.zcash', 'bbb.zcash'] && $param('last_processed_coin_block') === 1200 && $place() === [null, null, null],
         'nothing carried out, the last processed block as it was');
+
+    section('the same, read from a node of the node list: the next run reads one of another operator, FATAL when it gives a wrong root too');
+    // Two nodes, of two operators (alpha.test, beta.test), served as the node list serves them.
+    @mkdir($tmp . '/prescan-list');
+    file_put_contents($tmp . '/prescan-list/list.php', <<<'PHP'
+<?php
+$node = static fn(string $host, int $uptime): array => ['host' => $host, 'port' => 443, 'type' => 'indexer', 'protocol' => 'grpc',
+    'online' => 1, 'latency' => 10, 'chain_name' => 'main', 'block_height' => 3650, 'up_30d_c' => $uptime];
+header('Content-Type: application/json');
+echo json_encode(['nodes' => [$node('n1.alpha.test', 100), $node('n2.beta.test', 99)]]);
+PHP);
+    $procs[] = spawn(['php', '-S', '127.0.0.1:' . PORT_LIST, $tmp . '/prescan-list/list.php']);
+    usleep(500000);
+    $asConfigured = (string)file_get_contents($config);
+    file_put_contents($config, str_replace("const GRPC_NODE = '127.0.0.1:1';", "const GRPC_NODE = '';", $asConfigured) .
+        "const NODE_LIST_URL = 'http://127.0.0.1:" . PORT_LIST . "/api/v1.0/nodes';\n");
+    $log = $run();
+    $read = preg_match('/' . preg_quote($mismatch, '/') . ', reading (n1\.(alpha)\.test:443|n2\.(beta)\.test:443) of the node list: ' .
+        'the next run reads one of another operator/', $log, $m) === 1 ? $m[1] : '';
+    check($read !== '' && !str_contains($log, 'FATAL') && $blocks($steps) === range(1201, 3650),
+        'scanned whole from a node of the list: an error, not a FATAL one: ' . ($read !== '' ? $read : substr(trim($log), 0, 300)));
+    $operator = $read === 'n1.alpha.test:443' ? 'alpha.test' : 'beta.test';
+    check($param('root_mismatch_operator') === crc32($operator), 'its operator, ' . $operator . ', kept');
+    $other = $read === 'n1.alpha.test:443' ? 'n2.beta.test:443' : 'n1.alpha.test:443';
+    $log = $run();
+    check(str_contains($log, 'FATAL Error') && str_contains($log, $mismatch . ', reading ' . $other . ' of the node list, as a node ' .
+        'of another operator did before'), 'the next run on ' . $other . ': a wrong root there too, FATAL: ' . substr(trim($log), 0, 300));
+    check($domains() === ['aaa.zcash', 'bbb.zcash'] && $param('last_processed_coin_block') === 1200 &&
+        $param('root_mismatch_operator') === crc32($operator), 'nothing carried out, the operator kept');
+    file_put_contents($config, $asConfigured);
+
     file_put_contents($rootFile, $root3);
     $log = $run();
     check($noError($log) && str_contains($log, 'New SMT root validated: ' . $root3) &&
         $domains() === ['aaa.zcash', 'bbb.zcash', 'ccc.zcash', 'ddd.zcash'] && $param('last_processed_coin_block') === 3650,
         'once the root is right, the range synced with both REGs');
+    check($param('root_mismatch_operator') === null, 'the operator that gave a wrong root dropped');
 
     section('a new epoch: the place dropped');
     $setNode(['tip' => 3850]);

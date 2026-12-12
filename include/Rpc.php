@@ -46,6 +46,54 @@ class Rpc
     }
 
     /**
+     * The operator (operator()) whose nodes the node taken from the list leaves out, while the list has
+     * nodes of another (see getPublicGRPCNode()): as crc32() of it, the way the indexer keeps it
+     * (PARAM_ROOT_MISMATCH_OPERATOR). Null: none.
+     */
+    protected ?int $avoidOperator = null;
+
+    /**
+     * Leaves the nodes of an operator out of the pick from the list (see getPublicGRPCNode()): one
+     * whose blocks gave the indexer a root the chain has not anchored.
+     *
+     * @param int|null $operatorCrc crc32() of the operator (operator()), or null for none
+     * @return void
+     */
+    public function avoid(?int $operatorCrc): void
+    {
+        $this->avoidOperator = $operatorCrc;
+    }
+
+    /**
+     * A node as host:port, lowercased, without the scheme it may be written with (as GRPC_NODE may
+     * have one).
+     *
+     * @param string $node host:port or a URL
+     * @return string
+     */
+    public static function hostPort(string $node): string
+    {
+        return rtrim(strtolower(preg_replace('~^[a-z][a-z0-9+.-]*://~i', '', $node)), '/');
+    }
+
+    /**
+     * Whose node it is, as far as its name tells: its host's last two labels (zec.rocks, eu.zec.rocks
+     * and na.zec.rocks are one operator's), or its address.
+     *
+     * @param string $node host, host:port or a URL
+     * @return string
+     */
+    public static function operator(string $node): string
+    {
+        $host = trim(preg_replace('~:\d+$~', '', self::hostPort($node)), '[]');
+        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
+            return $host;
+        }
+
+        return implode('.', array_slice(explode('.', $host), -2));
+    }
+
+    /**
      * The public lightwalletd/Zaino nodes of a network, from the node list service (NODE_LIST_URL,
      * Nodus), the most reliable first: by their uptime over the last 30 days counted from when the
      * list first saw them (`up_30d_c`), then by latency. Counted that way, a node the list has known
@@ -108,7 +156,8 @@ class Rpc
     /**
      * A lightwalletd node from the public node list, for when no GRPC_NODE is configured: one of
      * the five most reliable (publicNodes()), picked at random, so that the indexers which take
-     * one do not all read the same node.
+     * one do not all read the same node. Of another operator than the one avoid() names, while the
+     * list has one.
      *
      * @param string $network see publicNodes()
      * @return string
@@ -116,7 +165,15 @@ class Rpc
      */
     protected function getPublicGRPCNode(string $network = COIN_NETWORK): string
     {
-        $nodes = array_slice(self::publicNodes($network), 0, 5);
+        $nodes = self::publicNodes($network);
+        if ($this->avoidOperator !== null) {
+            $others = array_values(array_filter(
+                $nodes,
+                fn(array $node): bool => crc32(self::operator($node['host'])) !== $this->avoidOperator
+            ));
+            $nodes = $others === [] ? $nodes : $others;
+        }
+        $nodes = array_slice($nodes, 0, 5);
         if ($nodes === []) {
             throw new RuntimeException('RPC: the list provider has no ' . $network . ' gRPC node');
         }

@@ -212,6 +212,11 @@ const PARAM_FATAL_TOLD_TS = 'fatal_told_ts';
 const PARAM_PRESCAN_BLOCK = 'prescan_block';
 const PARAM_PRESCAN_HASH32 = 'prescan_hash32';
 const PARAM_PRESCAN_BASE = 'prescan_base';
+// Present while a node of the node list (GRPC_NODE empty) has given a root the chain has not
+// anchored: crc32() of its operator (Rpc::operator()). The node taken from the list is then of
+// another operator (Rpc::avoid()), and a wrong root from one of another operator as well is FATAL.
+// Removed by the first root validated.
+const PARAM_ROOT_MISMATCH_OPERATOR = 'root_mismatch_operator';
 
 // The most items one page of an API list may hold (getParamCount()). Served to clients by the
 // registrar's getPaymentAddress, so they need not hardcode it.
