@@ -425,9 +425,12 @@ try {
     // Whether the node follows the chain now, told to the admin when it does not for a while. The
     // sync goes on regardless with the blocks the node has: see watchNodeLag().
     $gRpc = new Rpc(GRPC_NODE);
-    // A node of the list whose blocks gave a root the chain has not anchored: one of another
-    // operator is read instead (see the root check below).
-    $gRpc->avoid(getParams([PARAM_ROOT_MISMATCH_OPERATOR], $db)[PARAM_ROOT_MISMATCH_OPERATOR] ?? null);
+    // A node of the list whose blocks gave a root the chain has not anchored: for
+    // ROOT_MISMATCH_AVOID_SEC one of another operator is read instead (see the root check below).
+    $rootMismatch = getParams([PARAM_ROOT_MISMATCH_OPERATOR, PARAM_ROOT_MISMATCH_TS], $db);
+    $avoided = ($rootMismatch[PARAM_ROOT_MISMATCH_TS] ?? 0) > time() - ROOT_MISMATCH_AVOID_SEC ?
+        ($rootMismatch[PARAM_ROOT_MISMATCH_OPERATOR] ?? null) : null;
+    $gRpc->avoid($avoided);
     try {
         $nodeLag = nodeLag($gRpc, INDEXER_NODE_STALE_SEC);
         $watchedLag = $nodeLag;
@@ -735,12 +738,11 @@ try {
                 // its blocks, or shows one that never was, gives this too: the root shows that what it
                 // read is not the chain the registrar anchored, not that the chain is wrong. The next run
                 // reads a node of another operator, and scans the range whole again; FATAL only when one of
-                // another operator than the last has given a wrong root as well.
+                // another operator than the one avoided (ROOT_MISMATCH_AVOID_SEC) has given a wrong root as well.
                 if (GRPC_NODE === '') {
                     $operator = crc32(Rpc::operator($gRpc->getGRpcNode()));
-                    $before = getParams([PARAM_ROOT_MISMATCH_OPERATOR], $db)[PARAM_ROOT_MISMATCH_OPERATOR] ?? null;
-                    if ($before === null || $before === $operator) {
-                        setParams([PARAM_ROOT_MISMATCH_OPERATOR => $operator], $db);
+                    if ($avoided === null || $avoided === $operator) {
+                        setParams([PARAM_ROOT_MISMATCH_OPERATOR => $operator, PARAM_ROOT_MISMATCH_TS => time()], $db);
                         throw new RuntimeException(
                             $mismatch . ', reading ' . $gRpc->getGRpcNode() . ' of the node list: the next run reads one of ' .
                             'another operator'
@@ -765,9 +767,13 @@ try {
             }
 
             logEvent('New SMT root validated: ' . $lastSMTRoot, 'SMT Root', 'indexer.debug');
-            // The node read gives the chain's roots: one that did not is no longer kept from being read.
-            if ($db->doDelete('params', ['param' => PARAM_ROOT_MISMATCH_OPERATOR]) === false) {
-                throw new RuntimeException('Can\'t remove ' . PARAM_ROOT_MISMATCH_OPERATOR, INT_EXC_DB);
+            // The node read gives the chain's roots: one that did not is no longer kept from being read
+            // once ROOT_MISMATCH_AVOID_SEC has passed. Removed once, not at every checkpoint.
+            if ($rootMismatch !== [] && $avoided === null) {
+                if ($db->doDelete('params', ['param' => [PARAM_ROOT_MISMATCH_OPERATOR, PARAM_ROOT_MISMATCH_TS]]) === false) {
+                    throw new RuntimeException('Can\'t remove ' . PARAM_ROOT_MISMATCH_OPERATOR, INT_EXC_DB);
+                }
+                $rootMismatch = [];
             }
 
             $bcLastCheckpointBlockId = $lastCheckpoint['block_id'];

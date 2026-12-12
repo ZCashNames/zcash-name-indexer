@@ -137,6 +137,19 @@ if (!defined('SCANNER_TIMEOUT_SEC')) {
 if (!defined('NODE_LIST_URL')) {
     define('NODE_LIST_URL', 'https://nodus.alexxiy.top/api/v1.0/nodes');
 }
+// The node list as it was read last (Rpc::publicNodes()), one file for the indexer and the registrar in
+// its tree: read again once it is NODE_LIST_CACHE_SEC old, and taken in its place, up to
+// NODE_LIST_FALLBACK_SEC old, while the list cannot be read. An outage of the list stops neither for
+// that long. The ranking of the nodes moves slowly (their uptime over 30 days).
+if (!defined('NODE_LIST_CACHE_FILE')) {
+    define('NODE_LIST_CACHE_FILE', __DIR__ . '/resources/node_list_cache.json');
+}
+if (!defined('NODE_LIST_CACHE_SEC')) {
+    define('NODE_LIST_CACHE_SEC', 600);
+}
+if (!defined('NODE_LIST_FALLBACK_SEC')) {
+    define('NODE_LIST_FALLBACK_SEC', 604800);
+}
 
 // How old the node's newest block may be while the node counts as following the chain (nodeLag()).
 // Zcash makes a block every 25 seconds, so twenty minutes without one is a node that is not getting
@@ -213,10 +226,14 @@ const PARAM_PRESCAN_BLOCK = 'prescan_block';
 const PARAM_PRESCAN_HASH32 = 'prescan_hash32';
 const PARAM_PRESCAN_BASE = 'prescan_base';
 // Present while a node of the node list (GRPC_NODE empty) has given a root the chain has not
-// anchored: crc32() of its operator (Rpc::operator()). The node taken from the list is then of
-// another operator (Rpc::avoid()), and a wrong root from one of another operator as well is FATAL.
-// Removed by the first root validated.
+// anchored: crc32() of its operator (Rpc::operator()), and when (PARAM_ROOT_MISMATCH_TS). For
+// ROOT_MISMATCH_AVOID_SEC from then the node taken from the list is of another operator (Rpc::avoid()),
+// and a wrong root from one of another operator as well is FATAL. Removed by the first root validated
+// after that: removed by the first one, the operator was read again by the run after it, as like as
+// not (one of five nodes at random), and gave its wrong root again.
 const PARAM_ROOT_MISMATCH_OPERATOR = 'root_mismatch_operator';
+const PARAM_ROOT_MISMATCH_TS = 'root_mismatch_ts';
+const ROOT_MISMATCH_AVOID_SEC = 86400;
 
 // The most items one page of an API list may hold (getParamCount()). Served to clients by the
 // registrar's getPaymentAddress, so they need not hardcode it.

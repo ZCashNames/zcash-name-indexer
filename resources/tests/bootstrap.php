@@ -22,6 +22,16 @@ if (!defined('SCANNER_TIMEOUT_SEC')) {
     define('SCANNER_TIMEOUT_SEC', 60);
 }
 define('WORKLOGS_PATH', getenv('TEST_LOGS') ?: sys_get_temp_dir());
+// See config.php: no list kept, unless a test sets its own (node_list_test.php).
+if (!defined('NODE_LIST_CACHE_FILE')) {
+    define('NODE_LIST_CACHE_FILE', (getenv('TEST_TMP') ?: sys_get_temp_dir()) . '/node_list_cache.json');
+}
+if (!defined('NODE_LIST_CACHE_SEC')) {
+    define('NODE_LIST_CACHE_SEC', 0);
+}
+if (!defined('NODE_LIST_FALLBACK_SEC')) {
+    define('NODE_LIST_FALLBACK_SEC', 0);
+}
 if (getenv('TEST_DB_NAME') !== false) {
     define('DB_CONFIG', [
         'host' => (getenv('TEST_DB_HOST') ?: '127.0.0.1') . ':' . (getenv('TEST_DB_PORT') ?: '3306'),

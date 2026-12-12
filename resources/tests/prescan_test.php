@@ -18,7 +18,8 @@
 // check that fails on a range begun past the place rolls the range back and drops the place, and
 // the next run scans the range whole: only then is it a FATAL error; read from a node of the node list
 // (GRPC_NODE empty), not even then, and the next run reads a node of another operator, FATAL when that
-// gives a wrong root too (PARAM_ROOT_MISMATCH_OPERATOR), the operator dropped once a root is right. A
+// gives a wrong root too (PARAM_ROOT_MISMATCH_OPERATOR), the operator kept for a day
+// (ROOT_MISMATCH_AVOID_SEC) though a root is right, and dropped by the first root right after that. A
 // new epoch drops the place.
 // The progress lines of a range begun past the place count from there. Two checkpoints synced in one
 // run, the place between them: the first leaves nothing to scan, the second is scanned from the
@@ -319,7 +320,10 @@ PHP);
     check($noError($log) && str_contains($log, 'New SMT root validated: ' . $root3) &&
         $domains() === ['aaa.zcash', 'bbb.zcash', 'ccc.zcash', 'ddd.zcash'] && $param('last_processed_coin_block') === 3650,
         'once the root is right, the range synced with both REGs');
-    check($param('root_mismatch_operator') === null, 'the operator that gave a wrong root dropped');
+    check($param('root_mismatch_operator') === crc32($operator) && $param('root_mismatch_ts') !== null,
+        'the operator that gave a wrong root kept for a day (ROOT_MISMATCH_AVOID_SEC), though a root is right');
+    // As a day later.
+    $db->query("UPDATE params SET value = value - 86401 WHERE param = 'root_mismatch_ts'");
 
     section('a new epoch: the place dropped');
     $setNode(['tip' => 3850]);
@@ -343,6 +347,8 @@ PHP);
     $log = $run();
     check($noError($log) && str_contains($log, 'Scanning from block 3800: the pre-scan found no command in blocks 3651 to 3799') &&
         $domains() === ['aaa.zcash', 'bbb.zcash', 'ccc.zcash', 'ddd.zcash', 'eee.zcash', 'fff.zcash'], 'synced from block 3800');
+    check($param('root_mismatch_operator') === null && $param('root_mismatch_ts') === null,
+        'a day after the wrong root, the operator dropped by the root validated');
     check(preg_match('~Scanned through block 3810 of 3810 \(([0-9.]+) blocks/s\)~', $log, $m) === 1 && (float)$m[1] <= 11.0,
         'the line counts the 11 blocks this run scanned, not the blocks the pre-scan read');
 

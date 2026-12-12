@@ -11,5 +11,6 @@ release_type
 BACKLOG.md
 /resources/api_domains_count_cache.json*
 /resources/api_anchored_root_cache.txt*
+/resources/node_list_cache.json*
 /resources/api_info.lock
 /resources/sync.lock
