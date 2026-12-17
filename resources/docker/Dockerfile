@@ -85,10 +85,10 @@ ARG RR_PROXY_REPO=https://github.com/ZCashNames/zcash-name-rr-proxy
 # The scanner decrypts the shielded notes that carry every command. It is a build artifact
 # of a separate repository and is NOT in this one's git tree, so it must be fetched — a
 # clone alone leaves Rpc::TX_SCANNER_BIN pointing at a file that does not exist.
-ARG TX_SCANNER_VERSION=v0.1.2
+ARG TX_SCANNER_VERSION=v0.1.3
 # The SHA-256 of that release's rust_tx_scanner.gz, checked like rr-proxy's above and raised
 # together with TX_SCANNER_VERSION.
-ARG TX_SCANNER_SHA256=440bfc1ab075bee9348903eefab5d5dcb72be6fc02feb4bc4833048ac83d97f8
+ARG TX_SCANNER_SHA256=5029f7f76198cfdbeb52b6eca33c32fc3286ec86778dae4a6048f6f55fc19ccc
 ARG TX_SCANNER_REPO=https://github.com/ZCashNames/rust_tx_scanner
 
 # Debian trixie ships nginx 1.26.3; the current stable branch is 1.30.x and carries
