@@ -275,20 +275,66 @@ class Rpc
      */
     protected function getPublicGRPCNode(string $network = COIN_NETWORK): string
     {
+        $nodes = self::listCandidates($this->avoidOperator, $network);
+        if ($nodes === []) {
+            throw new RuntimeException('RPC: the list provider has no ' . $network . ' gRPC node');
+        }
+        // The first of them: one of the five at random.
+        return $nodes[0];
+    }
+
+    /**
+     * The nodes of the list an indexer with no GRPC_NODE reads, in the order it tries them (pickNode()):
+     * the five most reliable (publicNodes()), those of the operator $avoidOperator names left out while
+     * the list has others, in a random order, so that the indexers do not all read the same node; and
+     * one of each operator before the rest, so that a node that fails is followed by one of another
+     * operator, which does not fail with it as like as not.
+     *
+     * @param int|null $avoidOperator crc32() of an operator (see avoid()), or null for none
+     * @param string $network see publicNodes()
+     * @return list<string> host:port each; none when the list has no node
+     * @throws GuzzleException|RuntimeException|JsonException
+     */
+    public static function listCandidates(?int $avoidOperator = null, string $network = COIN_NETWORK): array
+    {
         $nodes = self::publicNodes($network);
-        if ($this->avoidOperator !== null) {
+        if ($avoidOperator !== null) {
             $others = array_values(array_filter(
                 $nodes,
-                fn(array $node): bool => crc32(self::operator($node['host'])) !== $this->avoidOperator
+                static fn(array $node): bool => crc32(self::operator($node['host'])) !== $avoidOperator
             ));
             $nodes = $others === [] ? $nodes : $others;
         }
         $nodes = array_slice($nodes, 0, 5);
-        if ($nodes === []) {
-            throw new RuntimeException('RPC: the list provider has no ' . $network . ' gRPC node');
+        shuffle($nodes);
+        $first = $rest = [];
+        foreach ($nodes as $node) {
+            $operator = self::operator($node['host']);
+            if (isset($first[$operator])) {
+                $rest[] = $node['host'] . ':' . $node['port'];
+            } else {
+                $first[$operator] = $node['host'] . ':' . $node['port'];
+            }
         }
-        $node = $nodes[array_rand($nodes)];
-        return $node['host'] . ':' . $node['port'];
+
+        return [...array_values($first), ...$rest];
+    }
+
+    /**
+     * What the scanner says its version is ("rust_tx_scanner 0.1.3"), or null when it says something
+     * else: for a message that tells the admin to update it (pickNode()).
+     *
+     * @return string|null
+     */
+    public static function scannerVersion(): ?string
+    {
+        try {
+            $version = self::execRawCommand(self::TX_SCANNER_BIN . ' --version', 10);
+        } catch (Throwable) {
+            return null;
+        }
+
+        return preg_match('/^rust_tx_scanner \S+$/D', $version) === 1 ? $version : null;
     }
 
     /**

@@ -19,9 +19,10 @@ const DB_CONFIG = [
 //     'db_name' => '{:db_name:}',
 // ];
 
-// The lightwalletd/Zaino node, host:port. Empty: one of the node list's (NODE_LIST_URL, see the
-// README), and for the registrar its most reliable, none taken at its word: no node of your own is
-// needed. Set, it is only the node tried first.
+// The lightwalletd/Zaino node, host:port. Empty: the node list's (NODE_LIST_URL, see the README), the
+// first of a few that follows the chain for the indexer, and for the registrar its most reliable, none
+// taken at its word: no node of your own is needed. Set, it is the indexer's only node, and only the
+// node the registrar tries first.
 const GRPC_NODE = '{:grpc_node:}';
 
 // Do not forget to add proper RPC URL(s) to db table rpc_list: chain_id=>rpc_url
@@ -55,7 +56,12 @@ const SMT_GENESIS_ROOT = '000000000000000000000000000000000000000000000000000000
 // exist, which is what makes the empty tree above the correct starting state.
 const COIN_GENESIS_BLOCK = 3438108;
 
-const COIN_SYNC_BLOCK_STEP = 5000;
+// How many blocks one call of the scanner reads (the sync, the pre-scan and the registrar). The scanner
+// downloads every transaction of them, and the public nodes limit the requests from one address
+// ("per-IP rate limit exceeded") or close the connection: a step that hits that fails whole and is
+// read again, so after a stop of a day (NU8: some 3,900 blocks) 5000-block steps never got through.
+// 100 is read in seconds; a node of your own may take more.
+const COIN_SYNC_BLOCK_STEP = 100;
 // Microseconds to sleep after each eth_call. 0 disables it.
 //
 // The limit on public endpoints is per-second CONCURRENCY, not total volume:

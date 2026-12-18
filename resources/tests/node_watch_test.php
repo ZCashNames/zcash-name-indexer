@@ -7,7 +7,11 @@
 // the first run, told once it has lasted INDEXER_NODE_ALERT_SEC, again every SYNC_STALL_REMIND_SEC,
 // and cleared by a run that reads what there is to read. A scanner that does not end, stopped at
 // SCANNER_TIMEOUT_SEC, killed when it does not stop, taken for a node that cannot be read. The
-// anchored root /v1.0/info caches dropped by a run that stores checkpoints, and only by one.
+// anchored root /v1.0/info caches dropped by a run that stores checkpoints, and only by one. With
+// GRPC_NODE empty, the nodes of the node list a run tries (pickNode()): the first that follows the
+// chain read, those tried before it only logged; INDEXER_NODE_TRIES at most, one of each operator
+// first, none of the operator avoided; none that will do told with why for each, or as the scanner's
+// fault when it cannot parse the newest block of any of them; the first that answered read all the same.
 // Runs a copy of the indexer with a test config under TEST_TMP, on the database of run.sh, with a
 // fake rr-proxy, a fake anchor endpoint and a fake scanner (fake_scanner.php).
 
@@ -54,6 +58,7 @@ $anchor = static fn(int $tip): mixed => file_put_contents($tmp . '/fanchor-watch
 $run = static function (array $node) use ($idx, $logs): string {
     fakeNode($idx, $node);
     @unlink($idx . '/resources/fake_scanner.calls');
+    @unlink($idx . '/resources/fake_scanner.nodes');
     $log = $logs . '/zNS-indexer.error.log';
     clearstatcache();
     $from = is_file($log) ? filesize($log) : 0;
@@ -83,7 +88,9 @@ try {
         'does not answer' => [['down' => true], 'The node cannot be read: Error: Failed to connect to gRPC server.'],
         'says it is not synced' => [['synced' => false], 'The node is still syncing (block 1000 of 1500)'],
         'has an old newest block' => [['age' => 1300], 'The node is behind: its newest block, #1000, is from'],
-        'gives blocks the scanner cannot read' => [['unreadable' => [900, 2000]], 'The node cannot be read: Error: Failed to parse transaction'],
+        'gives blocks the scanner cannot read' => [['unreadable' => [900, 2000]], 'The scanner cannot read the newest block of the node: ' .
+            'Error: Failed to parse transaction ' . hash('sha256', 'tx') . ': ' . $unreadable . '. rust_tx_scanner 0.0.0-fake does not ' .
+            'know transactions every node gives, those of a network upgrade as like as not: update it'],
     ] as $what => [$node, $message]) {
         section('a node that ' . $what);
         $db->query("DELETE FROM params WHERE param IN ('node_lag_since', 'node_lag_told')");
@@ -170,11 +177,123 @@ try {
     check(!str_contains(implode("\n", $calls()), 'uview'), 'the calls hold the commands alone');
     check(preg_match('/^scan \d+ \d+ 1$/m', implode("\n", $calls())) === 1, 'the blocks are asked for with their hashes');
 
+    // GRPC_NODE empty: the nodes a run tries are the node list's, here the list kept
+    // (NODE_LIST_CACHE_FILE), as young as the list leaves unread; the list itself is at a closed port.
+    $config = $idx . '/config/test.inc.php';
+    $asConfigured = (string)file_get_contents($config);
+    $fromList = str_replace("const GRPC_NODE = '127.0.0.1:1';", "const GRPC_NODE = '';", $asConfigured);
+    check($fromList !== $asConfigured, 'the copy set to read the node list');
+    file_put_contents($config, $fromList . "const NODE_LIST_URL = 'http://127.0.0.1:1/api/v1.0/nodes';\n");
+    $listed = static fn(string ...$hosts): int|false => file_put_contents($idx . '/resources/node_list_cache.json', json_encode(['mainnet' => [
+        'time' => time(),
+        'nodes' => array_map(static fn(string $host, int $i): array => ['host' => $host, 'port' => 443, 'protocol' => 'grpc',
+            'up_30d_c' => 99 - $i, 'latency' => 10, 'first_seen' => 1], $hosts, array_keys($hosts)),
+    ]]));
+    /** The calls of the run, by the node each was made to, the nodes in the order they were asked. */
+    $asked = static function () use ($idx): array {
+        $byNode = [];
+        $file = $idx . '/resources/fake_scanner.nodes';
+        foreach (is_file($file) ? file($file, FILE_IGNORE_NEW_LINES) : [] as $line) {
+            [$node, $call] = explode(' ', $line, 2);
+            $byNode[$node][] = $call;
+        }
+        return $byNode;
+    };
+    $debugLog = $logs . '/zNS-indexer.debug.log';
+    $down = ['down' => true];
+    $lagReset = static fn(): mixed => $db->query("DELETE FROM params WHERE param IN ('node_lag_since', 'node_lag_told')");
+
+    section('nodes of the node list: one that will not do is followed by another, and only logged');
+    // One that does not answer, one whose newest block the scanner cannot parse (a node that sends
+    // what is no transaction fails alone), and one that follows the chain, tried in a random order.
+    $listed('n1.alpha.test', 'n1.beta.test', 'n1.gamma.test');
+    $lagReset();
+    $skipped = 0;
+    for ($i = 0; $i < 12; $i++) {
+        clearstatcache();
+        $debugFrom = is_file($debugLog) ? filesize($debugLog) : 0;
+        $log = $run(['tip' => 2000, 'nodes' => ['n1.alpha.test:443' => $down, 'n1.beta.test:443' => ['unreadable' => [2000, 2000]]]]);
+        clearstatcache();
+        $debug = (string)file_get_contents($debugLog, false, null, $debugFrom);
+        $byNode = $asked();
+        $wrong = array_filter([
+            $log !== '' ? 'an error: ' . substr(trim($log), 0, 300) : null,
+            $param('node_lag_since') !== null ? 'a lag recorded' : null,
+            ($byNode['n1.alpha.test:443'] ?? ['syncstatus']) !== ['syncstatus'] ? 'alpha asked more than whether it is synced' : null,
+            ($byNode['n1.beta.test:443'] ?? ['syncstatus', 'scan 2000 1 1']) !== ['syncstatus', 'scan 2000 1 1'] ?
+                'beta asked more than its newest block' : null,
+            !in_array('blockcount', $byNode['n1.gamma.test:443'] ?? [], true) ? 'gamma not read' : null,
+            isset($byNode['n1.alpha.test:443']) && !str_contains($debug, 'n1.alpha.test:443 skipped, n1.gamma.test:443 read: ' .
+                'The node cannot be read: Error: Failed to connect to gRPC server.') ? 'alpha\'s skip not logged' : null,
+            isset($byNode['n1.beta.test:443']) && !str_contains($debug, 'n1.beta.test:443 skipped, n1.gamma.test:443 read: ' .
+                'The node cannot be read: Error: Failed to parse transaction') ? 'beta\'s skip not logged' : null,
+        ]);
+        if ($wrong !== []) {
+            break;
+        }
+        $skipped += count($byNode) > 1 ? 1 : 0;
+    }
+    check($wrong === [], 'gamma read on every run, no error, nothing recorded, the others only logged: ' . implode('; ', $wrong));
+    check($skipped > 0, 'and a node that will not do tried before it on ' . $skipped . ' of them');
+
+    section('nodes of the node list: none answers');
+    $lagReset();
+    $allDown = ['tip' => 2000, 'nodes' => ['n1.alpha.test:443' => $down, 'n1.beta.test:443' => $down, 'n1.gamma.test:443' => $down]];
+    $log = $run($allDown);
+    check(str_contains($log, 'None of the 3 nodes tried follows the chain. ') && array_filter(['alpha', 'beta', 'gamma'],
+        static fn(string $op): bool => !str_contains($log, 'n1.' . $op . '.test:443: The node cannot be read: Error: Failed to connect to gRPC server.')) === [],
+        'logged, with why for each: ' . substr(trim($log), 0, 400));
+    check(count($asked()) === 3 && abs($param('node_lag_since') - time()) < 30 && !str_contains($log, 'FATAL'),
+        'all three tried; recorded, not FATAL');
+    $db->query("UPDATE params SET value = value - 900 WHERE param = 'node_lag_since'");
+    $run($allDown);
+    check($param('node_lag_told') !== null, 'told once it has lasted INDEXER_NODE_ALERT_SEC');
+
+    section('nodes of the node list: the scanner cannot parse the newest block of any of them');
+    $lagReset();
+    $log = $run(['tip' => 2000, 'unreadable' => [2000, 2000]]);
+    check(preg_match('/The scanner cannot read the newest block of any of the 3 nodes tried \(n1\.\w+\.test:443, n1\.\w+\.test:443, ' .
+        'n1\.\w+\.test:443\): Error: Failed to parse transaction \w+: ' . $unreadable . '\. rust_tx_scanner 0\.0\.0-fake does not know ' .
+        'transactions every node gives, those of a network upgrade as like as not: update it/', $log) === 1,
+        'told as the scanner\'s, with its version: ' . substr(trim($log), 0, 400));
+    check(!str_contains($log, 'None of the') && $param('node_lag_since') !== null, 'not as the nodes\'; recorded');
+
+    section('nodes of the node list: none follows the chain, one answers');
+    $lagReset();
+    $log = $run(['tip' => 2000, 'nodes' => ['n1.alpha.test:443' => ['synced' => false], 'n1.beta.test:443' => $down, 'n1.gamma.test:443' => $down]]);
+    check(str_contains($log, 'None of the 3 nodes tried follows the chain. ') &&
+        str_contains($log, 'n1.alpha.test:443: The node is still syncing (block 2000 of 2500)'), 'logged, with why for each');
+    check(!str_contains($log, 'Exception (') && $param('node_lag_since') !== null,
+        'the run went on with the one that answered, as with the only node; recorded');
+
+    section('nodes of the node list: INDEXER_NODE_TRIES at most, one of each operator first');
+    $listed('a1.alpha.test', 'a2.alpha.test', 'a3.alpha.test', 'n1.beta.test', 'n1.gamma.test');
+    $tried = [];
+    for ($i = 0; $i < 4; $i++) {
+        $log = $run(['tip' => 2000, 'down' => true]);
+        $operators = array_map(static fn(string $node): string => Indexer\Rpc::operator($node), array_keys($asked()));
+        sort($operators);
+        $tried[] = $operators;
+    }
+    check(array_unique(array_map('json_encode', $tried)) === [json_encode(['alpha.test', 'beta.test', 'gamma.test'])],
+        'three nodes a run, one of each operator: ' . json_encode($tried));
+
+    section('nodes of the node list: none of an operator avoided');
+    $listed('n1.alpha.test', 'n1.beta.test', 'n1.gamma.test');
+    $lagReset();
+    $db->query("DELETE FROM params WHERE param IN ('root_mismatch_operator', 'root_mismatch_ts')");
+    $db->query("INSERT INTO params (param, value) VALUES ('root_mismatch_operator', " . crc32('alpha.test') . "), ('root_mismatch_ts', " . time() . ")");
+    $log = $run(['tip' => 2000, 'nodes' => ['n1.beta.test:443' => $down, 'n1.gamma.test:443' => $down]]);
+    check(!isset($asked()['n1.alpha.test:443']) && str_contains($log, 'None of the 2 nodes tried follows the chain. '),
+        'alpha\'s not tried, though it would do: ' . json_encode(array_keys($asked())));
+    $db->query("DELETE FROM params WHERE param IN ('root_mismatch_operator', 'root_mismatch_ts')");
+    file_put_contents($config, $asConfigured);
+
     section('the viewing key is in no message to the admin');
     $all = '';
     foreach (glob($logs . '/zNS-indexer.*.log') as $file) {
         foreach (file($file, FILE_IGNORE_NEW_LINES) as $line) {
-            if (str_contains($line, 'cannot be read:')) {
+            if (str_contains($line, 'cannot be read:') || str_contains($line, 'cannot read the newest block')) {
                 $all .= $line . "\n";
             }
         }

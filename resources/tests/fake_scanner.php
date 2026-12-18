@@ -16,19 +16,31 @@
 //   bad ({call: text})     what to print for a call instead of its answer, the call as it is logged
 //   slow (float, 0)        how long a blockhash takes, in seconds; each then logs when it ran, as
 //                          "<block> <start> <end>", to fake_scanner.times (the rounds of fillBlockHashes())
-// Every call is logged to fake_scanner.calls, one line each, without the options.
+//   nodes ({host:port: {...}})  what a node given with --grpc says otherwise: its keys over the others
+// Every call is logged to fake_scanner.calls, one line each, without the options, and to
+// fake_scanner.nodes with the node it was made to before it. `--version` answers as the scanner does.
 
+if (($argv[1] ?? null) === '--version') {
+    echo "rust_tx_scanner 0.0.0-fake\n";
+    exit;
+}
 $state = json_decode((string)file_get_contents(__DIR__ . '/fake_scanner.json'), true, 16, JSON_THROW_ON_ERROR);
 $args = array_slice($argv, 1);
+$node = '';
 while (isset($args[0]) && str_starts_with($args[0], '--')) {
+    if ($args[0] === '--grpc') {
+        $node = $args[1] ?? '';
+    }
     array_splice($args, 0, 2);
 }
+$state = array_replace($state, $state['nodes'][$node] ?? []);
 // `--` after the command ends the options, as it does for the scanner: what follows is an argument
 // even when it starts with "-" (see Rpc::validateAddress()).
 if (($args[1] ?? null) === '--') {
     array_splice($args, 1, 1);
 }
 file_put_contents(__DIR__ . '/fake_scanner.calls', implode(' ', $args) . "\n", FILE_APPEND);
+file_put_contents(__DIR__ . '/fake_scanner.nodes', $node . ' ' . implode(' ', $args) . "\n", FILE_APPEND);
 
 $fail = static function (string $message): never {
     fwrite(STDERR, 'Error: ' . $message . "\n");

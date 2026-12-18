@@ -10,6 +10,8 @@
 // an operator left out of the pick (Rpc::avoid()) while the list has others; a list that fails, answers
 // no list, or has no gRPC node; the list kept (NODE_LIST_CACHE_FILE): not read again while it is young,
 // taken while the list cannot be read and it is not too old, and logged then, one for each network.
+// The order an indexer tries the list's nodes in (Rpc::listCandidates()): the first five, at random,
+// one of each operator first, none of an operator avoided while the list has others.
 
 const PORT_LIST = 18617;
 const NODE_LIST_URL = 'http://127.0.0.1:' . PORT_LIST . '/api/v1.0/nodes';
@@ -115,6 +117,28 @@ try {
     check($rpc->getGRpcNode() === $first && count($requests()) === $before + 1, 'taken once for the Rpc, the list asked once');
     check((new Rpc('node.example.com:9067'))->getGRpcNode() === 'node.example.com:9067' && count($requests()) === $before + 1,
         'GRPC_NODE set: that node, the list not asked');
+
+    section('the nodes an indexer tries, in order: the first five at random, one of each operator first');
+    // The first five are of three operators: example.org, example.com (three) and an address.
+    $orders = [];
+    $firstOk = true;
+    for ($i = 0; $i < 40; $i++) {
+        $order = Rpc::listCandidates();
+        $orders[json_encode($order)] = true;
+        $sorted = $order;
+        sort($sorted);
+        $top5Sorted = $top5;
+        sort($top5Sorted);
+        $ops = array_map(static fn(string $node): string => Rpc::operator($node), $order);
+        $firstOk = $firstOk && $sorted === $top5Sorted && count(array_unique(array_slice($ops, 0, 3))) === 3 &&
+            array_slice($ops, 3) === ['example.com', 'example.com'];
+    }
+    check($firstOk, 'each time the five, the first three of three operators, the two left of example.com\'s after them');
+    check(count($orders) > 3, 'not always in the same order: ' . count($orders) . ' orders in 40');
+    $order = Rpc::listCandidates(crc32('example.com'));
+    $ops = array_map(static fn(string $node): string => Rpc::operator($node), $order);
+    check(count($order) === 5 && !in_array('example.com', $ops, true) && count(array_unique(array_slice($ops, 0, 3))) === 3,
+        'example.com avoided: the five of the others, one of each of their three operators first: ' . json_encode($order));
 
     section('whose node it is: its host\'s last two labels, three under ts.net or co.uk; every address one operator\'s');
     foreach ([

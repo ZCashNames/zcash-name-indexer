@@ -12,7 +12,6 @@ use Indexer\SparseMerkleTree;
 use Indexer\LockFileUtils;
 use Indexer\PreScan;
 use Indexer\SyncProgress;
-use GuzzleHttp\Exception\GuzzleException;
 
 require __DIR__ . '/vendor/autoload.php';
 require __DIR__ . '/config.php';
@@ -424,32 +423,16 @@ try {
     }
 
     // Whether the node follows the chain now, told to the admin when it does not for a while. The
-    // sync goes on regardless with the blocks the node has: see watchNodeLag().
-    $gRpc = new Rpc(GRPC_NODE);
+    // sync goes on regardless with the blocks the node has: see watchNodeLag(). Of the node list's,
+    // the first of a few that does (pickNode()).
     // A node of the list whose blocks gave a root the chain has not anchored: for
     // ROOT_MISMATCH_AVOID_SEC one of another operator is read instead (see the root check below).
     $rootMismatch = getParams([PARAM_ROOT_MISMATCH_OPERATOR, PARAM_ROOT_MISMATCH_TS], $db);
     $avoided = ($rootMismatch[PARAM_ROOT_MISMATCH_TS] ?? 0) > time() - ROOT_MISMATCH_AVOID_SEC ?
         ($rootMismatch[PARAM_ROOT_MISMATCH_OPERATOR] ?? null) : null;
-    $gRpc->avoid($avoided);
-    try {
-        $nodeLag = nodeLag($gRpc, INDEXER_NODE_STALE_SEC);
-        $watchedLag = $nodeLag;
-        // One that seems to follow the chain, yet has not reached a block the chain has anchored, holds
-        // the sync back all the same: a fork of its own, or a block anchored just now, which a
-        // node that follows the chain soon has.
-        if ($nodeLag === null && ($nodeTip = $gRpc->getBlockCount()) !== null && $nodeTip < $checkpoint['block_id']) {
-            $watchedLag = 'The node is at block ' . $nodeTip . ', below block ' . $checkpoint['block_id'] .
-                ' of the newest checkpoint the chain has anchored.';
-        }
-    } catch (RpcException | GuzzleException $e) {
-        // A node that does not answer, or whose newest block the scanner cannot read (a network
-        // upgrade it does not know), follows no chain either. The run ends here, logged by the
-        // handler below.
-        watchNodeLag('The node cannot be read: ' . ($e instanceof RpcException ? $e->output :
-            get_class($e) . ' (' . $e->getCode() . '): ' . $e->getMessage()), $db);
-        throw $e;
-    }
+    // No node that answers ends the run here, logged by the handler below.
+    ['rpc' => $gRpc, 'lag' => $nodeLag, 'watched' => $watchedLag, 'tip' => $nodeTip] =
+        pickNode($avoided, $checkpoint['block_id'], $db, $watchdogLockFile);
     // A node that follows the chain is taken for one only once the blocks to sync have been read as
     // well, when there are any: see the scan below.
     if ($watchedLag !== null || $checkpoint['block_id'] <= $params[PARAM_LAST_PROCESSED_COIN_BLOCK]) {

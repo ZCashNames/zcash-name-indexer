@@ -3,6 +3,7 @@
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
 use Indexer\Database;
+use Indexer\LockFileUtils;
 use Indexer\PreScan;
 use Indexer\Rpc;
 use Indexer\RpcException;
@@ -496,6 +497,125 @@ function nodeLag(Rpc $gRpc, int $staleSec): ?string
     }
 
     return null;
+}
+
+/**
+ * The node a sync run reads (see GRPC_NODE in the README): GRPC_NODE when it is set, the only one tried;
+ * otherwise up to INDEXER_NODE_TRIES of the node list's, in the order Rpc::listCandidates() gives them.
+ * The first that follows the chain (nodeLag()) and has reached the block of the newest checkpoint the
+ * chain has anchored is read, and the nodes tried before it are only logged (indexer.debug): a node
+ * that does not answer, or lags, no longer ends a run, nor makes one to tell the admin of, while
+ * another one will do.
+ *
+ * When none will do, the first that answered is read all the same, as the only node was before: the
+ * sync goes on with the blocks it has, and why none will do is for watchNodeLag(). When none answered,
+ * that is told to watchNodeLag() here, and the run ends. A scanner that cannot parse the newest block
+ * of any node tried is told as what it is, the scanner's fault: every node gives the same blocks, and
+ * those of a network upgrade the scanner does not know fail on all of them alike (NU8 did), while a
+ * node that sends what is no transaction fails alone.
+ *
+ * Each call of a check is given INDEXER_NODE_CHECK_TIMEOUT_SEC (SCANNER_TIMEOUT_SEC when that is
+ * shorter); the node read, SCANNER_TIMEOUT_SEC for the calls of the sync.
+ *
+ * @param int|null $avoided crc32() of the operator whose nodes the list's are picked without while it has
+ *        others (Rpc::avoid()), or null
+ * @param int $checkpointBlock the block of the newest checkpoint the chain has anchored
+ * @param Database $db
+ * @param string $lockFile the run's lock, moved forward before each node is tried
+ * @return array{rpc: Rpc, lag: ?string, watched: ?string, tip: ?int} the node read; nodeLag() of it (null:
+ *         it follows the chain); why no node tried will do, for watchNodeLag() (null: the one read will);
+ *         its newest block, when nodeLag() found it following the chain
+ * @throws RuntimeException no node answered, or the node list has none (told first; not FATAL: the
+ *         next run tries again)
+ */
+function pickNode(?int $avoided, int $checkpointBlock, Database $db, string $lockFile): array
+{
+    if (GRPC_NODE !== '') {
+        $nodes = [GRPC_NODE];
+    } else {
+        try {
+            $nodes = array_slice(Rpc::listCandidates($avoided), 0, INDEXER_NODE_TRIES);
+            if ($nodes === []) {
+                throw new RuntimeException('it has no ' . COIN_NETWORK . ' gRPC node');
+            }
+        } catch (GuzzleException | RuntimeException | JsonException $e) {
+            $text = 'No node of the node list to read: ' . mb_substr($e->getMessage(), 0, 300);
+            watchNodeLag($text, $db);
+            throw new RuntimeException($text);
+        }
+    }
+
+    $checkSec = min(SCANNER_TIMEOUT_SEC, INDEXER_NODE_CHECK_TIMEOUT_SEC);
+    // Why each node tried will not do; what the scanner said of those whose newest block it cannot
+    // parse; and the first that answered, though it will not do.
+    $failed = $unparsed = [];
+    $answered = null;
+    foreach ($nodes as $node) {
+        LockFileUtils::refreshLock($lockFile);
+        $check = new Rpc($node, $checkSec);
+        try {
+            $lag = nodeLag($check, INDEXER_NODE_STALE_SEC);
+            $tip = $lag === null ? $check->getBlockCount() : null;
+        } catch (RuntimeException | GuzzleException | JsonException $e) {
+            // A node that does not answer, or whose newest block the scanner cannot read (a network
+            // upgrade it does not know), follows no chain either.
+            if ($e instanceof RpcException && scannerCannotParse($e->output)) {
+                $unparsed[$node] = $e->output;
+            }
+            $failed[$node] = 'The node cannot be read: ' . ($e instanceof RpcException ? $e->output :
+                get_class($e) . ' (' . $e->getCode() . '): ' . $e->getMessage());
+            continue;
+        }
+        if ($lag === null && $tip !== null && $tip >= $checkpointBlock) {
+            foreach ($failed as $skipped => $why) {
+                logEvent($skipped . ' skipped, ' . $node . ' read: ' . $why, 'Node', 'indexer.debug');
+            }
+            return ['rpc' => new Rpc($node), 'lag' => null, 'watched' => null, 'tip' => $tip];
+        }
+        // One that seems to follow the chain, yet has not reached a block the chain has anchored, holds
+        // the sync back all the same: a fork of its own, or a block anchored just now, which a node
+        // that follows the chain soon has.
+        $failed[$node] = $lag ?? ($tip === null ? 'The node gave no height for its newest block.' :
+            'The node is at block ' . $tip . ', below block ' . $checkpointBlock . ' of the newest checkpoint the chain has anchored.');
+        $answered ??= ['node' => $node, 'lag' => $lag, 'tip' => $tip];
+    }
+
+    if (count($unparsed) === count($nodes)) {
+        $text = 'The scanner cannot read the newest block of ' . (count($nodes) === 1 ? 'the node' :
+            'any of the ' . count($nodes) . ' nodes tried (' . implode(', ', array_keys($unparsed)) . ')') . ': ' .
+            rtrim((string)reset($unparsed), '. ') . '. ' . (Rpc::scannerVersion() ?? 'The scanner') .
+            ' does not know transactions every node gives, those of a network upgrade as like as not: update it ' .
+            '(a Docker node by the image of a release that ships a newer one; a node from git by the binary of ' .
+            'the scanner\'s newest release in resources/rust_tx_scanner).';
+    } elseif (count($nodes) === 1) {
+        $text = (string)reset($failed);
+    } else {
+        // Each why cut to 300 characters, as the scanner's errors can run long, and ended once.
+        $text = 'None of the ' . count($nodes) . ' nodes tried follows the chain. ' . implode(' ', array_map(
+            static fn(string $node, string $why): string => $node . ': ' .
+                preg_replace('/(?<![.?!])$/D', '.', rtrim(mb_substr($why, 0, 300))),
+            array_keys($failed),
+            $failed
+        ));
+    }
+    if ($answered === null) {
+        // The run ends here, logged by the handler of indexer.php.
+        watchNodeLag($text, $db);
+        throw new RuntimeException($text);
+    }
+
+    return ['rpc' => new Rpc($answered['node']), 'lag' => $answered['lag'], 'watched' => $text, 'tip' => $answered['tip']];
+}
+
+/**
+ * Whether what the scanner said is that it cannot parse a transaction the node gave (see pickNode()).
+ *
+ * @param string $output what the scanner said (RpcException::$output)
+ * @return bool
+ */
+function scannerCannotParse(string $output): bool
+{
+    return str_contains($output, 'Failed to parse transaction');
 }
 
 /**

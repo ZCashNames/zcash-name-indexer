@@ -161,6 +161,18 @@ const INDEXER_NODE_STALE_SEC = 1200;
 // scanner cannot read, or its newest block older than INDEXER_NODE_STALE_SEC - before the admin is
 // told (watchNodeLag()). Long enough for a restart of the node, or for a network hiccup.
 const INDEXER_NODE_ALERT_SEC = 900;
+// How many nodes of the node list (GRPC_NODE empty) a sync run tries, one after another, before it
+// takes none of them for one that follows the chain (pickNode()). One that does not answer, or lags, is
+// followed by one of another operator, and the admin is told only when none of them will do.
+const INDEXER_NODE_TRIES = 3;
+// Time limit of each call of the scanner that checks a node (pickNode(): whether it is synced, the
+// scan of its newest block, its height). Well under SCANNER_TIMEOUT_SEC, which the scan of a whole
+// step needs: a node that holds the check costs the run this long, not that, before the next one is
+// tried. Three calls of INDEXER_NODE_TRIES nodes, the lock moved forward before each node, stay under
+// SYNC_LOCK_STALE_SEC. A SCANNER_TIMEOUT_SEC shorter than this (the tests') is taken instead.
+if (!defined('INDEXER_NODE_CHECK_TIMEOUT_SEC')) {
+    define('INDEXER_NODE_CHECK_TIMEOUT_SEC', 60);
+}
 
 // How far behind the node's tip the pre-scan keeps, so the blocks it has passed stay as they are (see
 // PreScan). zcashd reorganises no more than 99 blocks (MAX_REORG_LENGTH, one block short of coinbase
