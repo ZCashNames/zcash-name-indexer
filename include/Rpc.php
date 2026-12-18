@@ -461,8 +461,9 @@ class Rpc
         if ($exitCode === 124 || ($exitCode === 137 && $tookNs >= $timeoutSec * 1e9)) {
             throw new RpcException(
                 $command,
-                'The scanner did not finish within ' . $timeoutSec . ' s and was stopped. Either the ' .
-                'node did not answer, or it cannot serve what it was asked in that time: at most a scan of ' .
+                'The scanner did not finish within ' . $timeoutSec . ' s and was stopped. The node did not ' .
+                'answer, kept turning the requests away (the scanner sends a request turned away again for up ' .
+                'to about 40 s), or cannot serve what it was asked in that time: at most a scan of ' .
                 'COIN_SYNC_BLOCK_STEP blocks, which then has to be smaller.' . ($outputStr === '' ? '' : ' Output: ' . $outputStr),
                 true
             );
